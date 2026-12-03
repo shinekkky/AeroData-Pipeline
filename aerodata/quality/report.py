@@ -32,6 +32,8 @@ class QualityReport:
     rule_stats: list[dict[str, Any]] = field(default_factory=list)
     severity_stats: list[dict[str, Any]] = field(default_factory=list)
     anomalies: list[dict[str, Any]] = field(default_factory=list)
+    rule_results: list[dict[str, Any]] = field(default_factory=list)
+    dimension_stats: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -43,6 +45,8 @@ class QualityReport:
             "quality": {
                 "rule_stats": self.rule_stats,
                 "severity_stats": self.severity_stats,
+                "rule_results": self.rule_results,
+                "dimension_stats": self.dimension_stats,
                 "anomaly_samples": self.anomalies,
             },
             "metrics": self.metrics,
@@ -218,6 +222,75 @@ def _sample_anomalies(
     return sampled
 
 
+def _rule_results(db: Database, check_id: str | None) -> list[dict[str, Any]]:
+    """取规则级结论。
+
+    指定了检查批次就取那一批；否则取每条规则**最近一次**的结论——
+    报告关心的是"这个规则现在过不过"，不是历史上所有批次。
+    """
+    if check_id:
+        return _fetch_dicts(
+            db,
+            "SELECT rule_id, rule_name, dimension, rule_type, table_name, field_name, "
+            "severity, threshold, checked_count, error_count, affected_rows, error_rate, "
+            "status, check_time FROM dq_rule_result WHERE check_id = ? ORDER BY rule_id",
+            [check_id],
+        )
+    rows = _fetch_dicts(
+        db,
+        "SELECT check_id, rule_id, rule_name, dimension, rule_type, table_name, field_name, "
+        "severity, threshold, checked_count, error_count, affected_rows, error_rate, "
+        "status, check_time FROM dq_rule_result ORDER BY check_time DESC, rule_id",
+    )
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        rule_id = str(row["rule_id"])
+        if rule_id not in latest:
+            latest[rule_id] = row
+    return [latest[key] for key in sorted(latest)]
+
+
+def _dimension_stats(rule_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按质量维度汇总规则结论。"""
+    from .catalog import DIMENSION_LABELS
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rule_results:
+        dimension = str(row["dimension"])
+        bucket = grouped.setdefault(
+            dimension,
+            {
+                "dimension": dimension,
+                "dimension_label": DIMENSION_LABELS.get(dimension, dimension),
+                "checked": 0,
+                "error": 0,
+                "failed": 0,
+                "warned": 0,
+                "passed": 0,
+                "skipped": 0,
+            },
+        )
+        bucket["checked"] += int(row.get("checked_count") or 0)
+        bucket["error"] += int(row.get("error_count") or 0)
+        status = str(row.get("status") or "")
+        if status == "FAIL":
+            bucket["failed"] += 1
+        elif status == "WARN":
+            bucket["warned"] += 1
+        elif status == "SKIPPED":
+            bucket["skipped"] += 1
+        else:
+            bucket["passed"] += 1
+
+    out: list[dict[str, Any]] = []
+    for bucket in grouped.values():
+        bucket["error_rate"] = (
+            round(100.0 * bucket["error"] / bucket["checked"], 4) if bucket["checked"] else 0.0
+        )
+        out.append(bucket)
+    return out
+
+
 def build_report(db: Database, batch_id: str | None = None, top_n: int = 10) -> QualityReport:
     """生成质量报告。``batch_id`` 为空时统计全库。"""
     report = QualityReport(generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -257,6 +330,16 @@ def build_report(db: Database, batch_id: str | None = None, top_n: int = 10) -> 
     )
     report.severity_stats.sort(key=lambda r: _SEVERITY_ORDER.get(str(r["severity"]), 9))
     report.anomalies = _sample_anomalies(db, where, params)
+
+    # 规则级结论：批次报告取该批次，全库报告取每条规则最近一次
+    check_id = batch_id if batch_id else None
+    if not check_id:
+        latest = db.fetch_one(
+            "SELECT check_id FROM dq_rule_result ORDER BY check_time DESC LIMIT 1"
+        )
+        check_id = str(latest["check_id"]) if latest else None
+    report.rule_results = _rule_results(db, check_id)
+    report.dimension_stats = _dimension_stats(report.rule_results)
 
     metrics = _overall_metrics(db)
     metrics.update(_top_lists(db, top_n))
@@ -300,8 +383,11 @@ def _render_markdown(report: QualityReport) -> str:
                 ["状态", batch.get("status", "")],
                 ["源端记录数", batch.get("source_row_cnt", 0)],
                 ["ODS 新增 / 幂等跳过", f"{batch.get('ods_new_cnt', 0)} / {batch.get('ods_skip_cnt', 0)}"],
-                ["DWD 新增 / 更新 / 去重丢弃", f"{batch.get('dwd_insert_cnt', 0)} / {batch.get('dwd_update_cnt', 0)} / {batch.get('dwd_skip_cnt', 0)}"],
-                ["质量异常命中数", batch.get("anomaly_cnt", 0)],
+                ["DWD 新增 / 更新 / 未变化 / 批内去重", (
+                    f"{batch.get('dwd_insert_cnt', 0)} / {batch.get('dwd_update_cnt', 0)} / "
+                    f"{batch.get('dwd_unchanged_cnt', 0)} / {batch.get('dwd_skip_cnt', 0)}"
+                )],
+                ["质量异常观测 / 去重入库", f"{batch.get('anomaly_cnt', 0)} / {total_anomaly}"],
                 ["耗时(秒)", batch.get("duration_sec", 0)],
             ],
         )
@@ -309,7 +395,8 @@ def _render_markdown(report: QualityReport) -> str:
 
     parts.append("\n## 二、数据质量总览\n")
     parts.append(
-        f"本次共命中 **{total_anomaly}** 条质量异常"
+        f"本次共产生 **{batch.get('anomaly_cnt', 0)}** 条异常观测，"
+        f"按唯一键去重后入库 **{total_anomaly}** 条"
         f"（航班总数 {total_flight} 条，异常密度 "
         f"{round(100.0 * total_anomaly / total_flight, 2) if total_flight else 0}%）。\n"
     )
@@ -328,7 +415,54 @@ def _render_markdown(report: QualityReport) -> str:
         )
     )
 
-    parts.append("\n## 三、异常明细采样（每条规则最多 3 条）\n")
+    parts.append("\n## 三、规则结论（每条规则过没过）\n")
+    parts.append(
+        "> `SKIPPED` 表示该规则依赖外部真值数据（官方时刻表等），"
+        "**当前未评估**，不等于通过。\n"
+    )
+    parts.append(
+        _table(
+            ["规则编号", "规则", "维度", "类型", "严重度", "阈值", "检查行数", "异常数", "错误率", "结论"],
+            [
+                [
+                    r["rule_id"],
+                    r["rule_name"],
+                    r["dimension"],
+                    r["rule_type"],
+                    r["severity"],
+                    r["threshold"],
+                    r["checked_count"],
+                    r["error_count"],
+                    f"{float(r['error_rate'] or 0):.4%}",
+                    r["status"],
+                ]
+                for r in report.rule_results
+            ],
+        )
+    )
+
+    parts.append("\n### 按质量维度汇总\n")
+    parts.append(
+        _table(
+            ["维度", "规则数", "通过", "警告", "失败", "跳过", "检查次数", "异常数", "错误率"],
+            [
+                [
+                    d["dimension_label"],
+                    d["passed"] + d["warned"] + d["failed"] + d["skipped"],
+                    d["passed"],
+                    d["warned"],
+                    d["failed"],
+                    d["skipped"],
+                    d["checked"],
+                    d["error"],
+                    f"{d['error_rate']:.4%}",
+                ]
+                for d in report.dimension_stats
+            ],
+        )
+    )
+
+    parts.append("\n## 四、异常明细采样（每条规则最多 3 条）\n")
     parts.append(
         _table(
             ["严重度", "规则", "字段", "原始值", "标准化值", "说明"],
@@ -346,7 +480,7 @@ def _render_markdown(report: QualityReport) -> str:
         )
     )
 
-    parts.append("\n## 四、航班统计指标\n")
+    parts.append("\n## 五、航班统计指标\n")
     parts.append(
         _table(
             ["指标", "值"],
@@ -403,7 +537,7 @@ def _render_markdown(report: QualityReport) -> str:
         )
     )
 
-    parts.append("\n## 五、各层数据规模\n")
+    parts.append("\n## 六、各层数据规模\n")
     parts.append(
         _table(
             ["数据表", "行数"],

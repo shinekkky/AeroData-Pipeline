@@ -12,9 +12,17 @@ var/
 *.db-wal
 *.db-shm
 
+# 上传材料包（由 scripts/build_upload_bundle.py 生成）
+dist/
+AeroData_Pipeline_upload_*/
+
 # 报告输出（保留目录占位，报告本体不入库）
 reports/*.json
 reports/*.md
+
+# 采集日志与看板运行时产物
+logs/
+.streamlit/secrets.toml
 
 # 导出的样例数据（用 scripts/export_sample.py 重新生成）
 data/sample/

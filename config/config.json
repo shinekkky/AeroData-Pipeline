@@ -10,9 +10,82 @@
     "dialect": "sqlite",
     "path": "var/aerodata.db"
   },
+  "ingestion": {
+    "_comment": "采集层配置：全部外置，代码里不写死任何采集参数",
+    "enabled": true,
+    "log_dir": "logs",
+    "log_level": "INFO",
+    "default_timeout_sec": 600,
+    "retry": {
+      "max_attempts": 3,
+      "backoff_base_sec": 2.0,
+      "backoff_max_sec": 60.0,
+      "multiplier": 2.0,
+      "jitter": 0.1
+    },
+    "collectors": [
+      {
+        "name": "simulator",
+        "type": "simulator",
+        "enabled": true,
+        "timeout_sec": 300,
+        "routes_file": "data/reference/routes_daily.json",
+        "days": 14,
+        "seed": 20260101,
+        "defect_rate": 0.06
+      },
+      {
+        "name": "asean_mysql",
+        "type": "mysql",
+        "enabled": false,
+        "timeout_sec": 300,
+        "settings_file": "",
+        "settings_key": "db_config",
+        "table": "asean_flights_table"
+      },
+      {
+        "name": "asean_script",
+        "type": "asean_script",
+        "enabled": false,
+        "timeout_sec": 28800,
+        "script_path": "",
+        "python_executable": "python",
+        "args": [],
+        "env": {},
+        "result_file": "",
+        "read_mode": "mysql",
+        "settings_file": "",
+        "table": "asean_flights_table"
+      },
+      {
+        "name": "csv_export",
+        "type": "csv",
+        "enabled": false,
+        "timeout_sec": 120,
+        "path": "data/sample"
+      }
+    ],
+    "schedule": {
+      "enabled": false,
+      "timezone": "Asia/Shanghai",
+      "misfire_grace_sec": 300,
+      "coalesce": true,
+      "max_instances": 1,
+      "jobs": [
+        {
+          "name": "daily_ingest",
+          "collector": "asean_mysql",
+          "cron": "30 2 * * *",
+          "incremental": true,
+          "enabled": false
+        }
+      ]
+    }
+  },
   "reports_dir": "reports",
   "delay_threshold_min": 15,
   "early_threshold_min": 5,
   "max_flight_duration_min": 1200,
-  "min_flight_duration_min": 30
+  "min_flight_duration_min": 30,
+  "lookback_days": 3
 }

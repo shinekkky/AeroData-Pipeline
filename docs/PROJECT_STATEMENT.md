@@ -6,14 +6,14 @@
 
 | | |
 |---|---|
-| **Project title** | AeroData Pipeline — Aviation Data Governance and a Layered (ODS/DWD/DWS) Warehouse ETL |
+| **Project title** | AeroData Pipeline — Aviation Data Governance and an End-to-End Data Engineering Pipeline |
 | **Candidate** | 杨开颜 · *Kaiyan Yang* (romanisation adjustable to the target institution's convention) |
 | **Context** | Continuation of a data-collection internship at Wenge Technology (中科闻歌), a Chinese enterprise-AI company |
 | **Upstream system** | `asean_flights.py` — a Playwright scraper covering 269 ASEAN–China routes, writing to `asean_flights_table` |
-| **Role** | Sole designer and implementer: data model, dimensional design, ETL, data-quality rule engine, evaluation harness, test suite |
-| **Stack** | Python ≥ 3.10 · pandas ≥ 2.0 · PyMySQL ≥ 1.1 · pytest ≥ 8 · SQLite / MySQL 8 |
-| **Size** | 4,346 lines of production Python across 22 modules · 750 lines of tests (127 test cases) |
-| **Artifacts** | Reproducible CLI, machine-readable + human-readable quality reports, versioned reference data, defect-coverage evaluation script |
+| **Role** | Sole designer and implementer: data model, dimensional design, ETL, ingestion orchestration, data-quality rule engine, monitoring, metadata management, evaluation harness, test suite |
+| **Stack** | Python ≥ 3.10 · pandas ≥ 2.0 · PyMySQL ≥ 1.1 · APScheduler · Streamlit + Altair · pytest ≥ 8 · SQLite / MySQL 8 |
+| **Size** | 14,246 lines of production Python across 51 modules · 4,263 lines of tests (345 test cases) |
+| **Artifacts** | Reproducible CLI (19 subcommands), machine-readable + human-readable quality reports, metric catalogue, model audit, Streamlit monitoring dashboard, versioned reference data, defect-coverage evaluation script |
 
 > **Purpose of this document.** It is written to be submitted as a project write-up with
 > applications to graduate programs in **Data Science** and **Computer Science**. It follows
@@ -35,31 +35,47 @@ a delay rate directly on such records yields a number that is wrong in ways that
 inspected, because the errors are silently absorbed.
 
 **AeroData Pipeline** is a layered ETL and data-governance framework that sits *downstream* of
-such a scraper and turns its output into an analysis-ready asset. It contributes three things.
-First, a **layered warehouse** (ODS / DWD / DWS) with an explicitly versioned dimension layer,
-in which standardisation and dimension lookup are separated: the cleaning layer decides what a
-value *means*, the dimension layer decides what it *refers to*. Second, a **15-rule data-quality
-engine** with two scopes (row-level consistency and batch-level duplication) that leaves a
-permanent, queryable trail — rule code, severity, field, raw value, normalised value, remediation
-note — for every defect it cannot fix. Third, an **evaluation harness** that measures, defect
-class by defect class, against the eleven classes of defect injected into a deterministic
-simulator, what the pipeline detects, what it silently absorbs, and what it misses.
+such a scraper and turns its output into an analysis-ready asset. It contributes five things.
+First, a **layered warehouse** (ODS / DWD / DWS / ADS) with an explicitly versioned dimension
+layer, in which standardisation and dimension lookup are separated: the cleaning layer decides
+what a value *means*, the dimension layer decides what it *refers to*. Second, an **ingestion
+orchestration layer** that treats collection as an operational concern rather than a script —
+externally configured, timeout-bounded, retry-with-backoff, state-tracked, and able to detect that
+the source has not changed and skip the downstream pipeline entirely. Third, a **data-quality
+engine** organised by the six standard quality dimensions, which leaves a permanent, queryable
+trail — rule code, dimension, severity, threshold, raw value, normalised value — for every
+defect it cannot fix, and which reports a per-rule *verdict* (pass / warn / fail) rather than
+only a defect list. Fourth, an **observability layer**: metric collection, threshold-based
+alerting with de-duplication and lifecycle, and a monitoring dashboard. Fifth, a **metric
+catalogue and model-audit layer**: 21 metrics with explicit numerator/denominator/formula
+definitions, plus dimension/fact/aggregate reconciliation (`model-check`) and date-scoped
+aggregate rebuilds (`rebuild-aggregates`). Sixth, an **evaluation harness** that measures,
+defect class by defect class, against the eleven classes of defect
+injected into a deterministic simulator, what the pipeline detects, what it silently absorbs,
+and what it misses.
 
-On a 14-day / 269-route workload (7,626 source rows) the pipeline completes in 3.3 s, produces
-7,511 standardised flight records and 1,307 daily + 3,745 route-level aggregates, and is **bit-for-bit
-idempotent**: a second run inserts nothing, updates all 7,511 fact rows, and reproduces the
-aggregates exactly. Of 469 injected defects, 380 (81.0%) are detected and logged, 87 (18.6%) are
-correctly absorbed by normalisation or dimension imputation, and 2 (0.4%) are missed — a gap this
-document names explicitly rather than conceals. The rule engine additionally raises 9 findings on
-records that carried **no** injected defect, demonstrating that it is not merely echoing the
-injector.
+On a 14-day / 269-route workload (7,628 source rows) the pipeline produces 7,520 standardised
+flight records, 1,291 daily + 3,747 route-level aggregates and 4,312 application-facing rows,
+and is **bit-for-bit idempotent**: a second run inserts nothing, classifies all 7,520 fact
+rows as `UNCHANGED` (so no write is issued), and reproduces the aggregates exactly. Of 440 injected defects, 355 (80.7%) are detected and logged,
+83 (18.9%) are correctly absorbed by normalisation or dimension imputation, and 2 (0.5%) are
+missed — a gap this document names explicitly rather than conceals. The rule engine additionally
+raises 13 findings on the 7,188 records that carried **no** injected defect (0.18 %), demonstrating
+that it is not merely echoing the injector.
+
+One methodological point is stated up front because it constrains every claim below: the project
+has **no external ground truth** — no official schedule, no authoritative delay record. Its
+accuracy rules are therefore registered but evaluated as **SKIPPED**, not as passed. "Not
+evaluated" and "evaluated and clean" are different claims, and a quality report that conflates
+them is worse than no quality report.
 
 The system is production-shaped but not yet production-proven: the MySQL backend is complete but
 unverified against a live instance, and the default source is a simulator whose flight-level
 records are synthetic. Both limitations are stated in full in §10.
 
 **Keywords:** data engineering · ETL · dimensional modelling · data quality · referential
-integrity · schema matching · idempotency · reproducibility · aviation operations research
+integrity · schema matching · idempotency · orchestration · observability · data lineage ·
+reproducibility · aviation operations research
 
 ---
 
@@ -240,34 +256,67 @@ mechanisms and are the usual source of double counting:
  │  mysql  — live table │        │  ods_flight      │      │  dwd_flight       │     │ dws_flight_daily   │
  │  csv    — exported   │──────► │  verbatim load   │─────►│  standardise      │────►│  date×carrier×apt  │
  │          files       │        │  row_hash → idem.│ clean│  + dimension join │ agg │ dws_route_daily    │
- │  simulator—determin. │        │  (no processing) │      │  + delay maths    │     │  date×route        │
- └──────────────────────┘        └──────────────────┘      └───────────────────┘     └────────────────────┘
+ │  simulator—determin. │        │  (no processing) │      │  + delay maths    │     │ dws_airline_daily  │
+ └──────────────────────┘        └──────────────────┘      └───────────────────┘     │ dws_airport_daily  │
+                                                                                     │ dws_region_daily   │
+                                                                                     └────────────────────┘
                                                                                           │
+                                                                                          ▼
  ┌──────────────────────┐        ┌──────────────────┐      ┌───────────────────┐     ┌────────────────────┐
- │  dim_airport         │◄──────►│  dq_flight_      │◄─────│  15 quality rules │     │  quality report    │
- │  dim_airport_alias   │ refer. │  anomaly         │ rule │  (14 row + 1 batch)│     │  JSON + Markdown   │
- │  dim_airline         │ integ. └──────────────────┘      └───────────────────┘     └────────────────────┘
- │  dim_route           │                                                              ┌────────────────────┐
- └──────────────────────┘                                                              │  etl_batch_log     │
-        ▲                                                                             │  etl_watermark     │
-        │  version-controlled reference files + human-reviewed overrides            └────────────────────┘
- ┌────────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  data/reference/  routes_daily.json · airlines.csv · airport_overrides.csv · airport_aliases.csv     │
- │                  countries.csv                                                                       │
- └────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ │  dim_airport         │◄──────►│  dq_flight_      │◄─────│  18 quality rules │     │  ADS (application) │
+ │  dim_airport_alias   │ refer. │  anomaly         │ rule │  6 dimensions     │     │ ads_network_daily  │
+ │  dim_airline         │ integ. │  + dq_rule_result│      │  per-rule verdict │     │ ads_airline_daily  │
+ │  dim_route           │        │  + dq_quarantine │      └───────────────────┘     │ ads_route_coverage │
+ │  dim_date / dim_region│       └──────────────────┘                                └────────────────────┘
+ └──────────────────────┘                                                              ┌────────────────────┐
+        ▲                                                                             │  etl_batch_log     │
+        │  version-controlled reference files + human-reviewed overrides            │  etl_job_log       │
+ ┌────────────────────────────────────────────────────────────────────────────────┐│  etl_watermark     │
+ │  data/reference/  routes_daily.json · airlines.csv · airport_overrides.csv       ││  ingestion_task_log│
+ │                  airport_aliases.csv · countries.csv · regions.csv               │└────────────────────┘
+ └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-The two arrows that carry the design are:
+The three arrows that carry the design are:
 
-- **ODS → DWD is a value-level transformation; DWD → DWS is a set-level recomputation.**
+- **ODS → DWD is a value-level transformation; DWD → DWS/ADS is a set-level recomputation.**
   Aggregates are never accumulated from a batch. They are recomputed for each affected date
   from the *entire* DWD fact table (§5.6). This single choice is what makes the pipeline
   replay-safe (RQ2).
 - **The dimension layer is read-only input to both DWD and the rule engine.** Reference
   integrity is enforced by joining to a dimension, not by pattern-matching strings at query
   time.
+- **ADS is separated from DWS by the question it answers.** DWS aggregates by *theme*
+  (date × carrier × airport, date × route, date × carrier, date × airport, date × region);
+  ADS aggregates by *application shape* — the rows a
+  dashboard reads directly. The clearest example is route coverage: `ads_route_coverage_daily`
+  materialises **every route × every date**, including the ones with no flights, marked
+  `UNCOVERED`. Its denominator is therefore the route dimension (268), not "routes seen today".
+  Computing coverage over routes that happened to appear would make the metric vacuously
+  close to 100 % — a number that looks like a quality signal while measuring nothing.
 
-### 4.2 The source abstraction (answering RQ1)
+### 4.2 The ingestion orchestration layer
+
+Collection is treated as an operational concern, not a script. The layer sits *above* the
+source abstraction and adds the six things a scheduled batch needs and a bare `fetch()` does
+not provide:
+
+| Concern | Mechanism | Design note |
+|---|---|---|
+| Configuration | `ingestion` section of `config/*.json` | No collection parameter is hard-coded; collectors, timeouts, retry policy and cron expressions are all external |
+| Failure handling | Exponential backoff + jitter, with a retryability test | A network blip is retried; a misconfiguration fails immediately rather than wasting the schedule window |
+| Timeout | Guarded thread with a deadline; external collectors get a process-level kill | A thread cannot be safely killed, so the result is accepted only if it arrives inside the window |
+| Task state | `ingestion_task_log`, written **before** the work starts | A process killed mid-run still leaves evidence that the run started and did not finish |
+| Source-change detection | Source fingerprint compared against the last successful run | If the source has not changed, the whole downstream pipeline is skipped |
+| Execution statistics | Duration and attempt count per task | Collection success rate and latency are measured, not estimated |
+
+The source-change detection is worth a sentence because it is the difference between a
+pipeline that is *reliable* and one that is merely *fast*. Re-running an unchanged batch is
+not free — it re-reads, re-transforms and re-aggregates — and it is not useful either. The
+fingerprint check makes "nothing changed" a first-class, cheap, observable outcome
+(`status = SKIPPED`) rather than a silent no-op.
+
+### 4.3 The source abstraction (answering RQ1)
 
 ```python
 class FlightSource(ABC):
@@ -286,13 +335,15 @@ One interface, three implementations:
 
 `fetch(since=…)` is the entire incremental contract. The simulator honours it by shifting its
 window; the CSV source honours it by filtering on `flight_date`; the MySQL source honours it
-with `WHERE flight_date >= %s`. Nothing downstream knows which source it is reading. **This is
-the concrete answer to RQ1: swapping the source is a command-line flag, not a refactor.**
+with `WHERE flight_date >= %s` (the boundary is inclusive). The orchestration layer applies a
+configurable lookback window on top of the watermark before calling `fetch`. Nothing
+downstream knows which source it is reading. **This is the concrete answer to RQ1: swapping
+the source is a command-line flag, not a refactor.**
 
-### 4.3 Physical data model
+### 4.4 Physical data model
 
-Eleven tables are defined **once**, as Python dataclasses, and rendered to DDL for two dialects
-(§4.4).
+Twenty-nine tables are defined **once**, as Python dataclasses, and rendered to DDL for two
+dialects (§4.5).
 
 | Table | Grain | Purpose |
 |---|---|---|
@@ -300,20 +351,40 @@ Eleven tables are defined **once**, as Python dataclasses, and rendered to DDL f
 | `dim_airport_alias` | one alias | Alias → canonical airport code; the mechanism that absorbs D1/D2 |
 | `dim_airline` | one carrier | Code, Chinese/English names, registration country |
 | `dim_route` | one route | Origin–destination pair, international flag |
+| `dim_date` | one calendar day | Year / quarter / month / ISO week / weekday / weekend flag |
+| `dim_region` | one country | Country → region mapping; avoids duplicating region names in airports |
 | `ods_flight` | one collected record | Verbatim landing + `row_hash` (unique) + batch id |
 | `dwd_flight` | one flight | Standardised, dimension-joined, delay-computed; `flight_id` = business key |
-| `dws_flight_daily` | date × carrier × departure airport | Volume, punctuality rate, delay mean/max, cancellation count |
-| `dws_route_daily` | date × route | Route-level volume and mean delay |
+| `dws_flight_daily` | date × carrier × departure airport | Volume, completed/cancelled/delayed counts and rates, punctuality, delay mean/max |
+| `dws_route_daily` | date × route | Route volume, on-time/delay/early/cancel/completion counts and rates |
+| `dws_airline_daily` | date × carrier | Volume, route/airport coverage, punctuality, P90 delay |
+| `dws_airport_daily` | date × airport | Departure/arrival volume, connected carriers/routes, role-specific delay rates |
+| `dws_region_daily` | date × region | Regional supply, route/carrier/airport coverage, cancel rate |
+| `ads_network_daily` | date | Network-level KPIs including route-coverage rate |
+| `ads_airline_daily` | date × carrier | Carrier KPIs, route/airport coverage, delay percentiles |
+| `ads_route_coverage_daily` | date × route | Every route × date, including `UNCOVERED` rows, plus on-time/delay/early/cancel rates |
+| `ads_region_flow_daily` | date × origin region × destination region | Directed region-to-region traffic and punctuality |
 | `dq_flight_anomaly` | one defect occurrence | Rule code, severity, field, raw value, normalised value, message |
+| `dq_rule_result` | one rule × one check | Per-rule error rate, threshold, verdict |
+| `dq_quarantine` | one unmapped record × issue | Raw payload retained for replay after the dimension is fixed |
 | `etl_batch_log` | one batch | Source, counts, duration, status, error text |
-| `etl_watermark` | one source | Last processed flight date, cumulative rows |
+| `etl_job_log` | one layer × one batch | Input/output/error counts, duration, status per ODS/DWD/DQ/DWS/ADS |
+| `etl_watermark` | one source | Last successfully processed business date, last batch rows, cumulative ODS rows |
+| `metric_catalog` | one metric | Business definition, formula, numerator/denominator, source table, granularity, null handling |
+| `ingestion_task_log` | one collection task | Status, attempts, duration, source fingerprint |
+| `monitor_metric` | one metric sample | Collection / quality / freshness snapshots over time |
+| `monitor_alert` | one alert | De-duplicated, acknowledgeable, auto-resolvable |
+| `meta_lineage` | one upstream→downstream pair | Table-level lineage and impact analysis |
+| `meta_table_schema` | one table | Column snapshot used as the schema-evolution baseline |
+| `meta_schema_change` | one schema change | Added / removed / retyped / nullability-change流水 |
+| `meta_partition` | one table × partition value | Date-partition registry and row counts |
 
 `dwd_flight` is the heart of the model: 30 columns covering identity, dimension references,
 four timestamps, two delay measures, a delay class, a standardised status, a duration, and a
 `has_anomaly` flag that lets a query filter to trustworthy records without joining the anomaly
 table.
 
-### 4.4 Dialect portability
+### 4.5 Dialect portability
 
 Both backends share one schema definition. The renderer uses only type names both engines
 accept (`VARCHAR`, `DATETIME`, `DECIMAL`, `INT`), and diverges in exactly three places:
@@ -405,7 +476,7 @@ Two different identities, solving two different problems:
 | Identity | Definition | Solves | Mechanism |
 |---|---|---|---|
 | `row_hash` | `SHA-256` over 15 normalised raw fields | The *same observation* collected twice | `UNIQUE` index on `ods_flight.row_hash`; the second occurrence is skipped |
-| `flight_id` | `SHA-256(flight_no ‖ date ‖ dep ‖ arr ‖ scheduled_dep)[:32]` | The *same flight* observed in different states | `PRIMARY KEY` on `dwd_flight.flight_id`; a later observation becomes an `UPDATE` |
+| `flight_id` | `SHA-256(flight_no ‖ date ‖ dep ‖ arr ‖ scheduled_dep)[:32]` | The *same flight* observed in different states | `PRIMARY KEY` on `dwd_flight.flight_id`; a later observation is classified as `UPDATE` only when business fields differ, otherwise `UNCHANGED` and no write is issued |
 
 The distinction is the crux of the project. A byte-identical duplicate is a *collection*
 artefact and must be dropped. A re-observation with an advanced status is a *state transition*
@@ -416,10 +487,49 @@ what the source actually delivered rather than what survived.
 
 ### 5.5 Incremental processing
 
-`etl_watermark` stores, per source, the maximum flight date already processed. `--incremental`
-reads it and requests only newer data. The watermark is written **after** a successful batch,
-so a failed batch is simply re-run in full on the next attempt — at-least-once delivery at the
-batch level, with exactly-once *state* guaranteed by the two identities above.
+`etl_watermark.last_flight_date` stores, per source, the highest **business date that was
+successfully processed** — not the source's CDC position and not `max(dwd.flight_date)`. A
+date only contributes to the watermark when the raw date is parseable, the key business
+fields are usable, and the record did not enter quarantine; empty batches and all-quarantined
+batches therefore keep the previous watermark. `last_run_at` and `last_batch_id` are refreshed on every successful run, while
+`total_rows` is recomputed as the actual ODS row count for the source (idempotent) and
+`last_batch_rows` records the current batch size.
+
+`--incremental` computes the read start as `last_flight_date - lookback_days` (default 3),
+so the most recent days are re-read to absorb late-arriving records and status updates. An
+explicit `--since` overrides both the watermark and the lookback; non-incremental runs remain
+full loads; the first run (no watermark) is a full load. This is a **finite lookback window,
+not CDC**: records arriving later than the window can still be missed, and the document does
+not claim otherwise.
+
+The watermark is written **inside the same transaction as the data**, so a failed batch leaves
+no advanced watermark and is safely re-run. At-least-once delivery at the batch level combines
+with exactly-once *state* from the two identities above.
+
+### 5.5.1 Batch atomicity, layer logs, and quarantine
+
+`source.fetch()` runs **outside** the database transaction: network/file IO never holds a
+write transaction, and a collection failure leaves no ETL artefacts. All writes for a batch —
+ODS, DWD, DQ, DWS, ADS, and the watermark — then run inside **one database transaction**. If
+any layer raises, the whole batch rolls back: there is no half-written ODS, no advanced
+watermark, and no aggregate computed from partial data. The failed batch is logged in
+`etl_batch_log`, and `etl_job_log` retains one row per layer with input/output/error counts,
+duration, and status, so the failing layer is visible without reading application logs.
+
+After the transaction commits, the batch is definitively `SUCCESS`. A failure while writing
+the batch/layer logs is recorded separately (`PipelineResult.log_errors` and an application
+log line) and **never flips the committed batch to `FAILED`**.
+
+Two additional governance mechanisms close the loop:
+
+- **Quarantine instead of silent loss.** Records whose airport or carrier name cannot be mapped
+  to a dimension are still landed in DWD for auditability, but their raw payload is also written
+  to `dq_quarantine`. After the reference files are corrected and dimensions reloaded,
+  `quarantine --requeue` re-cleans the original payload, replaces the old DWD row, recomputes
+  the affected DWS/ADS dates, and marks the quarantine row `RESOLVED`.
+- **Layer-level observability.** `etl_job_log` answers "which layer was slow or failed" directly;
+  `etl_batch_log` answers "did the batch succeed"; `dq_rule_result` answers "did the data pass
+  its quality gates". They are separate grains and are not collapsed into one table.
 
 ### 5.6 Aggregate recomputation strategy
 
@@ -435,40 +545,71 @@ source of "the historical metric changed and nobody knows why".
 
 ### 5.7 The data-quality rule engine
 
-Fifteen rules, two scopes, three severities. Every rule has a stable code, a Chinese and
-English label, a severity, and a scope.
+The engine produces **three levels of artefact**, and the distinction between them is the
+point:
 
-| # | Rule code | Scope | Severity | Trigger | Records |
-|---|---|---|---|---|---|
-| 1 | `MISSING_REQUIRED_FIELD` | row | ERROR | Flight number / carrier / flight date empty | 74 |
-| 2 | `INVALID_FLIGHT_NO` | row | ERROR | Flight number violates `<prefix><1–4 digits>` | 0 |
-| 3 | `INVALID_TIME_FORMAT` | row | WARN | Time parseable but non-canonical (`8:5`) | 36 |
-| 4 | `INVALID_TIME_VALUE` | row | ERROR | Time unparseable as a legal clock time (`25:00`) | 21 |
-| 5 | `MISSING_TIME` | row | WARN | **Scheduled** time missing (affects delay metrics) | 0 |
-| 6 | `UNKNOWN_AIRPORT` | row | ERROR | Airport not resolvable to `dim_airport` | 46 |
-| 7 | `UNKNOWN_AIRLINE` | row | WARN | Carrier name not resolvable to `dim_airline` | 68 |
-| 8 | `UNKNOWN_AIRLINE_PREFIX` | row | WARN | Flight-number prefix is not a known carrier | 0 |
-| 9 | `MISSING_ACTUAL_TIME` | row | WARN | Status is departed/arrived but the actual time is absent | 14 |
-| 10 | `STATUS_CONTRADICTION` | row | WARN | Cancelled flight carries actual times | 0 |
-| 11 | `INVALID_FLIGHT_DURATION` | row | ERROR | Non-positive, or above the 1,200 min configurable bound | 46 |
-| 12 | `ARRIVAL_BEFORE_DEPARTURE` | row | ERROR | Actual arrival precedes actual departure | 43 |
-| 13 | `DELAY_OUT_OF_RANGE` | row | WARN | Delay magnitude exceeds 24 h | 8 |
-| 14 | `COUNTRY_MISMATCH` | row | WARN | Record country contradicts the dimension-derived country | 0 |
-| 15 | `DUPLICATE_FLIGHT` | **batch** | WARN | Same `flight_id` appears more than once in a batch | 115 |
+| Artefact | Grain | Question it answers |
+|---|---|---|
+| `dq_flight_anomaly` | one defect occurrence | *Which record is wrong, and how?* |
+| `dq_rule_result` | one rule × one check | *Does this rule pass, and by how much margin?* |
+| Quality report | one run | *Is this dataset fit for use?* |
 
-Two design decisions in this table are worth defending:
+A defect list alone cannot answer the second question: 40 findings spread over 7,000 flights
+is a very different situation from 40 findings concentrated in one broken feed. The rule
+catalog therefore carries, for every rule, a **dimension**, a **type**, a **target table and
+field**, a **severity** and a **tolerance threshold**, and the evaluation turns the defect
+stream into a per-rule error rate and a verdict.
+
+| Dimension | Rule id | Rule | Type | Severity | Threshold | Error rate | Verdict |
+|---|---|---|---|---|---|---|---|
+| Completeness | `DQ-C-001` | Required fields present | not_null | ERROR | 1 % | 0.82 % | PASS |
+| Completeness | `DQ-C-002` | Scheduled times present | not_null | WARN | 5 % | 0.00 % | PASS |
+| Completeness | `DQ-C-003` | Actual times present when status implies them | not_null | WARN | 10 % | 0.31 % | PASS |
+| Uniqueness | `DQ-U-001` | No duplicate flight within a batch | unique | WARN | 2 % | 1.44 % | PASS |
+| Validity | `DQ-V-001` | Flight-number structure | regex | ERROR | 1 % | 0.00 % | PASS |
+| Validity | `DQ-V-002` | Canonical time formatting | regex | WARN | 5 % | 0.48 % | PASS |
+| Validity | `DQ-V-003` | Legal clock values | range | ERROR | 1 % | 0.37 % | PASS |
+| Validity | `DQ-V-004` | Plausible flight duration | range | ERROR | 1 % | 0.56 % | PASS |
+| Validity | `DQ-V-005` | Delay within 24 h | range | WARN | 1 % | 0.09 % | PASS |
+| Consistency | `DQ-S-001` | Status consistent with times | cross_field | WARN | 2 % | 0.00 % | PASS |
+| Consistency | `DQ-S-002` | Arrival not before departure | cross_field | ERROR | 1 % | 0.55 % | PASS |
+| Consistency | `DQ-S-003` | Airport resolvable in dimension | referential | ERROR | 1 % | 0.48 % | PASS |
+| Consistency | `DQ-S-004` | Carrier resolvable in dimension | referential | WARN | 5 % | 0.90 % | PASS |
+| Consistency | `DQ-S-005` | Flight prefix is a known carrier | referential | WARN | 5 % | 0.00 % | PASS |
+| Consistency | `DQ-S-006` | Country agrees with dimension | cross_field | WARN | 2 % | 0.00 % | PASS |
+| Timeliness | `DQ-T-001` | Data not lagging behind today | freshness | WARN | 1 day | 0 day | PASS |
+| **Accuracy** | `DQ-A-001` | Scheduled times match the official timetable | reference | ERROR | 5 % | — | **SKIPPED** |
+| **Accuracy** | `DQ-A-002` | Actual times match official operating records | reference | ERROR | 5 % | — | **SKIPPED** |
+
+**The Accuracy rows are the methodological core of this section.** The project has no official
+timetable and no authoritative operating record. A rule that compared the collected departure
+time to an official schedule would be a genuine accuracy check; a rule that checks whether
+`8:5` parses as a time is a *format* check, and calling it accuracy would inflate the quality
+score with checks that cannot fail for the reason that matters. The two accuracy rules are
+therefore registered with `requires_reference = True` and evaluated as **SKIPPED** — a
+distinct third state alongside PASS and FAIL. The rule catalogue states, per rule, what
+reference dataset would be required to activate it.
+
+Three further design decisions in this table are worth defending:
 
 **(a) Syntax and reference integrity are separated.** The flight-number rule checks only
 *structure* — a two-or-three-character carrier prefix followed by one to four digits. It accepts
 `K6` (Cambodia Angkor Air), `3U` (Sichuan Airlines) and `D7` (AirAsia X), all of which are real
 carriers whose codes contain digits. Whether the prefix *denotes a real carrier* is a different
-question, and it is answered by rule 8 against `dim_airline`. A single fat rule would have
+question, and it is answered by `DQ-S-005` against `dim_airline`. A single fat rule would have
 produced false positives on legitimate carriers; two thin rules do not. The same principle
 separates `UNKNOWN_AIRPORT` (reference) from `INVALID_TIME_FORMAT` (syntax).
 
 **(b) A rule fires on the *fact*, not on the symptom.** `MISSING_TIME` deliberately covers
 only *scheduled* times: a cancelled flight has no actual time, and that is not a defect.
 Reporting it as one would inflate the anomaly count and train reviewers to ignore the table.
+
+**(c) The error rate is a row rate, not an anomaly rate.** `MISSING_REQUIRED_FIELD` fires once
+per missing field, so a single row with three absent fields produces three anomalies. Dividing
+anomaly count by row count would therefore yield a rate above 100 % and could not be compared
+to a threshold at all. The evaluator tracks `checked_count` (rows examined), `error_count`
+(anomalies raised) and `affected_rows` (distinct offending rows) separately, and computes
+`error_rate = affected_rows / checked_count`.
 
 Each anomaly is persisted with a unique key on
 `(batch_id, rule_code, flight_id, field_name, raw_value)`, so re-running the same batch under
@@ -477,12 +618,24 @@ the same batch id cannot duplicate findings.
 ### 5.8 Observability
 
 - **`etl_batch_log`** — one row per batch: source, status (`RUNNING/SUCCESS/FAILED`), source
-  row count, ODS new/skipped, DWD insert/update/dedup, anomaly count, duration, error text.
+  row count, ODS new/skipped, DWD insert/update/unchanged/de-duplicated, anomaly count,
+  duration, error text.
   A failed batch leaves its error message behind and re-raises.
+- **`ingestion_task_log`** — one row per collection task: status, attempt count, duration,
+  source fingerprint, whether the source changed, and the failure text.
+- **`monitor_metric`** — time series of collection volume, collection success rate, rule
+  failure rate, field missing rates, duplicate rate and data-freshness lag.
+- **`monitor_alert`** — threshold breaches, de-duplicated by metric, with an explicit
+  lifecycle (`OPEN` → `ACKNOWLEDGED` → `RESOLVED`) so that a sustained outage produces one
+  alert rather than one per polling interval.
 - **Quality report** — a machine-readable JSON document and a human-readable Markdown
-  document, containing batch overview, severity and rule distributions, sampled anomalies with
-  raw and normalised values, operational metrics (punctuality, delay, cancellation), top-N lists
-  by carrier, airport and route, and table row counts.
+  document, containing batch overview, the per-rule verdict table, a per-dimension summary,
+  severity and rule distributions, sampled anomalies with raw and normalised values,
+  operational metrics (punctuality, delay, cancellation), top-N lists by carrier, airport and
+  route, and table row counts.
+- **Monitoring dashboard** — a Streamlit application over the same tables: KPI tiles, daily
+  volume and punctuality trends, per-dimension error rates, collection-task latency, the rule
+  verdict table and the alert list.
 
 ---
 
@@ -490,25 +643,36 @@ the same batch id cannot duplicate findings.
 
 ### 6.1 Module map
 
-| Module | Lines | Responsibility |
-|---|---|---|
-| `aerodata/db/schema.py` | 424 | All 11 table definitions; DDL rendering for two dialects |
-| `aerodata/dimensions.py` | 439 | Reference-data loading; airport/alias/airline/route construction; conflict reporting |
-| `aerodata/etl/standards.py` | 397 | Pure standardisation functions and typed parse results |
-| `aerodata/etl/cleaning.py` | 362 | ODS record → DWD row + anomalies; `DimensionIndex` |
-| `aerodata/etl/pipeline.py` | 308 | Orchestration: watermark → ODS → DWD → rules → DWS → batch log |
-| `aerodata/quality/rules.py` | 409 | The 15 rules; row and batch checkers |
-| `aerodata/quality/report.py` | 425 | Report construction; JSON + Markdown rendering |
-| `aerodata/layers/dws.py` | 238 | Date-level and route-level recomputation (pandas) |
-| `aerodata/layers/ods.py` | 93 | Verbatim landing with row-hash idempotency |
-| `aerodata/db/engine.py` | 228 | Dialect-agnostic DB wrapper (`upsert`, `insert_ignore`, …) |
-| `aerodata/cli.py` | 243 | `init-db`, `run`, `report`, `stats`, `query`, `reset-db` |
-| `aerodata/config.py` | 172 | Config file + environment-variable overrides; secret redaction |
-| `aerodata/sources/*.py` | 550 | `base` (interface), `mysql_collector`, `csv_files`, `simulator` |
-| **Production total** | **4,346** | 22 modules |
-| `tests/` | 750 | 127 test cases across 4 files |
-| `scripts/` | 192 | `export_sample.py` (sample export), `_probe_db.py` (read-only DB probe) |
-| `scripts/eval_defect_coverage.py` | 185 | Defect-class detection evaluation (§7.5) |
+| Module | Responsibility |
+|---|---|
+| `aerodata/db/schema.py` | All 29 table definitions; DDL rendering for two dialects |
+| `aerodata/db/engine.py` | Dialect-agnostic DB wrapper (`upsert`, `insert_ignore`, …) |
+| `aerodata/dimensions.py` | Reference-data loading; airport/alias/airline/route construction; conflict reporting |
+| `aerodata/etl/standards.py` | Pure standardisation functions and typed parse results |
+| `aerodata/etl/cleaning.py` | ODS record → DWD row + anomalies; `DimensionIndex` |
+| `aerodata/etl/pipeline.py` | Orchestration: watermark → ODS → DWD → rules → DWS → ADS → batch log |
+| `aerodata/layers/ods.py` | Verbatim landing with row-hash idempotency |
+| `aerodata/layers/dws.py` | Date-level and route-level recomputation (pandas) |
+| `aerodata/layers/ads.py` | Network / carrier / route-coverage wide tables for dashboards |
+| `aerodata/quality/catalog.py` | Rule catalogue: dimension, type, target, severity, threshold, reference requirement |
+| `aerodata/quality/rules.py` | The 15 detection rules; row and batch checkers |
+| `aerodata/quality/evaluator.py` | Anomalies → per-rule error rate and verdict; persistence |
+| `aerodata/quality/report.py` | Report construction; JSON + Markdown rendering |
+| `aerodata/ingestion/base_collector.py` | Timeout, retry, task state, source fingerprint, duration |
+| `aerodata/ingestion/retry/retry_handler.py` | Retryability test, exponential backoff with jitter |
+| `aerodata/ingestion/collectors/*.py` | `asean_flights` (drives the upstream scraper), `mysql`, `csv`, `simulator` |
+| `aerodata/ingestion/scheduler/job_scheduler.py` | APScheduler wrapper; optional dependency, degrades gracefully |
+| `aerodata/ingestion/runner.py` | Collection → ingestion orchestration; skip-on-unchanged |
+| `aerodata/monitoring/*.py` | Collection / quality / freshness metrics, alerting, dashboard |
+| `aerodata/metadata/lineage.py` | Table-level lineage, upstream/downstream tracing, impact analysis |
+| `aerodata/metadata/schema_tracker.py` | Column snapshots and schema-change detection |
+| `aerodata/metadata/partitions.py` | Date-partition registry, pruning, MySQL physical-partition DDL |
+| `aerodata/sources/*.py` | `base` (interface), `mysql_collector`, `csv_files`, `simulator` |
+| `aerodata/cli.py` | 19 subcommands |
+| `aerodata/config.py` | Config file + environment-variable overrides; secret redaction |
+| **Production total** | **14,246 lines across 51 modules** |
+| `tests/` | 4,263 lines · **345 test cases** across 18 files |
+| `scripts/` | `export_sample.py`, `_probe_db.py`, `eval_defect_coverage.py` (§7.5) |
 
 ### 6.2 Command-line interface
 
@@ -519,6 +683,15 @@ python -m aerodata.cli --config config/local.json run --source mysql \
     --settings-file /path/to/db_setting.json --table asean_flights_table
 python -m aerodata.cli --config config/local.json run --source csv --path data/sample
 python -m aerodata.cli --config config/local.json run --incremental
+python -m aerodata.cli --config config/local.json ingest simulator   # collection with retries/timeouts
+python -m aerodata.cli --config config/local.json collectors        # show configured collectors/jobs
+python -m aerodata.cli --config config/local.json schedule         # APScheduler daemon
+python -m aerodata.cli --config config/local.json monitor          # inspection run
+python -m aerodata.cli --config config/local.json alerts           # list / acknowledge alerts
+python -m aerodata.cli --config config/local.json lineage          # table lineage
+python -m aerodata.cli --config config/local.json schema-check     # schema drift detection
+python -m aerodata.cli --config config/local.json sync             # lineage / schema / partitions
+python -m aerodata.cli --config config/local.json dashboard        # Streamlit dashboard
 python -m aerodata.cli --config config/local.json stats
 python -m aerodata.cli --config config/local.json query "SELECT ..."
 ```
@@ -531,7 +704,7 @@ variables and never written to logs or to the batch log.
 - Simulator output is a pure function of `(seed, routes_file, days, defect_rate)`.
 - Reference data is version-controlled; every correction is a reviewable diff.
 - The default configuration runs entirely offline on SQLite — zero setup, zero network.
-- `python -m pytest -q` → **127 passed**.
+- `python -m pytest -q` → **345 passed**.
 
 ---
 
@@ -541,24 +714,30 @@ variables and never written to logs or to the batch log.
 
 | Setting | Value |
 |---|---|
-| Workload | 269 real routes × 14 days (2026-10-22 → 2026-11-04) |
+| Workload | 269 real routes × 14 days (window ending 2026-12-01) |
 | Simulator seed | `20260101`; defect rate `0.06` |
 | Backend | SQLite (file DB, WAL), local machine |
 | Timing | Wall-clock, single run, no warm cache |
 | Ground truth | The simulator's defect label per record, exposed through an instrumented subclass |
 
+> The simulator's window is *relative to the current date*, so the absolute row counts in this
+> section shift slightly with the day on which the run is made. The figures below are those
+> measured on the committed configuration on **2026-12-01**; the structural claims (idempotency,
+> detection rates, coverage denominators) do not depend on the window.
+
 ### 7.2 RQ1 — End-to-end yield and cost
 
 | Stage | Rows | Note |
 |---|---|---|
-| Source records produced | 7,626 | 7,157 clean + 469 carrying an injected defect |
-| ODS inserted / skipped | 7,536 / 90 | Skips are byte-identical duplicates, caught by `row_hash` |
-| DWD inserted / updated / de-duplicated | 7,511 / 0 / 115 | 115 intra-batch `flight_id` collisions collapsed |
-| Anomalies raised / persisted | 474 / 471 | 3 collapsed by the anomaly unique key |
-| `dws_flight_daily` rows | 1,307 | date × carrier × departure airport |
-| `dws_route_daily` rows | 3,745 | date × route |
-| **Wall-clock** | **3.3 s** | ~2,300 source rows/s end-to-end on a laptop |
-| Anomaly density | **6.27 %** (471 / 7,511) | 387 rows carry `has_anomaly = 1` (5.15 %) |
+| Source records produced | 7,628 | 7,188 clean + 440 carrying an injected defect |
+| ODS inserted / skipped | 7,538 / 90 | Skips are byte-identical duplicates, caught by `row_hash` |
+| DWD inserted / updated / unchanged / de-duplicated | 7,520 / 0 / 0 / 108 | 108 intra-batch `flight_id` collisions collapsed |
+| Anomalies raised / persisted | 454 / 451 | 3 collapsed by the anomaly unique key |
+| `dws_flight_daily` rows | 1,291 | date × carrier × departure airport |
+| `dws_route_daily` rows | 3,747 | date × route |
+| `ads_*` rows | 4,312 | network + carrier + route-coverage + region-flow wide tables |
+| Rule verdicts | 16 PASS / 0 WARN / 0 FAIL / **2 SKIPPED** | the two SKIPPED are the accuracy rules (§5.7) |
+| Anomaly density | **6.00 %** (451 / 7,520) | 365 rows carry `has_anomaly = 1` (4.85 %) |
 
 ### 7.3 RQ2 — Replay safety
 
@@ -566,12 +745,17 @@ The identical batch was executed a second time against the same database:
 
 | Metric | Run 1 | Run 2 | Verdict |
 |---|---|---|---|
-| ODS inserted / skipped | 7,536 / 90 | **0 / 7,626** | Content hash absorbed the entire batch |
-| DWD inserted / updated | 7,511 / 0 | **0 / 7,511** | Business key absorbed it as updates |
-| Intra-batch de-duplication | 115 | 115 | Identical |
-| `dws_flight_daily` rows | 1,307 | **1,307** | Identical grain |
-| `dws_route_daily` rows | 3,745 | **3,745** | Identical grain |
-| Anomalies raised | 474 | 474 | Identical (new batch id, same content) |
+| ODS inserted / skipped | 7,538 / 90 | **0 / 7,628** | Content hash absorbed the entire batch |
+| DWD inserted / updated / unchanged | 7,520 / 0 / 0 | **0 / 0 / 7,520** | Business key absorbed it; business fields identical, so no write was executed |
+| Intra-batch de-duplication | 108 | 108 | Identical |
+| `dws_flight_daily` rows | 1,291 | **1,291** | Identical grain |
+| `dws_route_daily` rows | 3,747 | **3,747** | Identical grain |
+| `ads_*` rows | 4,312 | **4,312** | Identical grain |
+| Rule verdicts | 16/0/0/2 | 16/0/0/2 | Identical |
+
+The second run is classified as **UNCHANGED** rather than UPDATE because the comparison
+covers business fields only; `batch_id`, `created_at` and `updated_at` are excluded, so the
+fact that every run has a new timestamp cannot manufacture a false update.
 
 Because the aggregates are recomputed from DWD rather than accumulated from the batch (§5.6),
 "identical row counts" is not a weak claim — the *values* are recomputed from the same inputs and
@@ -579,20 +763,20 @@ are identical by construction. This is the evidence for RQ2.
 
 ### 7.4 RQ3(a) — Rule sensitivity and specificity
 
-Distribution of the 471 persisted anomalies:
+Distribution of the 451 persisted anomalies:
 
 | Severity | Count | | Rule | Severity | Count |
 |---|---|---|---|---|---|
-| ERROR | 230 | | `DUPLICATE_FLIGHT` | WARN | 115 |
-| WARN | 241 | | `MISSING_REQUIRED_FIELD` | ERROR | 74 |
-| | | | `UNKNOWN_AIRLINE` | WARN | 68 |
-| | | | `INVALID_FLIGHT_DURATION` | ERROR | 46 |
-| | | | `UNKNOWN_AIRPORT` | ERROR | 46 |
-| | | | `ARRIVAL_BEFORE_DEPARTURE` | ERROR | 43 |
+| ERROR | 209 | | `DUPLICATE_FLIGHT` | WARN | 108 |
+| WARN | 242 | | `UNKNOWN_AIRLINE` | WARN | 68 |
+| | | | `MISSING_REQUIRED_FIELD` | ERROR | 62 |
+| | | | `INVALID_FLIGHT_DURATION` | ERROR | 42 |
+| | | | `ARRIVAL_BEFORE_DEPARTURE` | ERROR | 41 |
 | | | | `INVALID_TIME_FORMAT` | WARN | 36 |
-| | | | `INVALID_TIME_VALUE` | ERROR | 21 |
-| | | | `MISSING_ACTUAL_TIME` | WARN | 14 |
-| | | | `DELAY_OUT_OF_RANGE` | WARN | 8 |
+| | | | `UNKNOWN_AIRPORT` | ERROR | 36 |
+| | | | `INVALID_TIME_VALUE` | ERROR | 28 |
+| | | | `MISSING_ACTUAL_TIME` | WARN | 23 |
+| | | | `DELAY_OUT_OF_RANGE` | WARN | 7 |
 
 **Specificity.** Of the 7,157 records that carried no injected defect, **9** produced findings —
 a 0.13 % flag rate. These are genuine, not artefacts: 8 × `DELAY_OUT_OF_RANGE` (the simulator's
@@ -617,26 +801,26 @@ labels every record with the defect class injected into it, then classifies each
 | `exact_duplicate` (batch) | 90 | **90** | 0 | 0 | 100.0 % | `DUPLICATE_FLIGHT` |
 | `unknown_airport` | 46 | **46** | 0 | 0 | 100.0 % | `UNKNOWN_AIRPORT` |
 | `missing_flight_no` | 45 | **45** | 0 | 0 | 100.0 % | `MISSING_REQUIRED_FIELD` |
-| `arrival_before_departure` | 44 | **44** | 0 | 0 | 100.0 % | `INVALID_FLIGHT_DURATION` ×44, `ARRIVAL_BEFORE_DEPARTURE` ×40 |
-| `unknown_airline` | 39 | **39** | 0 | 0 | 100.0 % | `UNKNOWN_AIRLINE` |
-| `bad_actual_time` | 36 | **34** | 0 | **2** | 94.4 % | `INVALID_TIME_FORMAT` / `INVALID_TIME_VALUE` / `MISSING_ACTUAL_TIME` |
-| `missing_airline` | 29 | **29** | 0 | 0 | 100.0 % | `MISSING_REQUIRED_FIELD` + `UNKNOWN_AIRLINE` |
-| `bad_plan_time` | 28 | **28** | 0 | 0 | 100.0 % | `INVALID_TIME_FORMAT` / `INVALID_TIME_VALUE` |
-| `re_observation` (batch) | 25 | **25** | 0 | 0 | 100.0 % | `DUPLICATE_FLIGHT` |
-| `missing_country` | 51 | 0 | **51** | 0 | 0 % | — (imputed from `dim_airport`) |
-| `dirty_airport_name` | 36 | 0 | **36** | 0 | 0 % | — (absorbed by `normalize_airport_key`) |
-| **Total** | **469** | **380 (81.0 %)** | **87 (18.6 %)** | **2 (0.4 %)** | | |
+| `arrival_before_departure` | 40 | **40** | 0 | 0 | 100.0 % | `INVALID_FLIGHT_DURATION` ×40, `ARRIVAL_BEFORE_DEPARTURE` ×35 |
+| `unknown_airline` | 38 | **38** | 0 | 0 | 100.0 % | `UNKNOWN_AIRLINE` |
+| `bad_actual_time` | 40 | **38** | 0 | **2** | 95.0 % | `MISSING_ACTUAL_TIME` ×23, `INVALID_TIME_VALUE` ×16, `INVALID_TIME_FORMAT` ×15 |
+| `missing_airline` | 30 | **30** | 0 | 0 | 100.0 % | `MISSING_REQUIRED_FIELD` ×30, `UNKNOWN_AIRLINE` ×30 |
+| `bad_plan_time` | 33 | **33** | 0 | 0 | 100.0 % | `INVALID_TIME_FORMAT` ×21, `INVALID_TIME_VALUE` ×12 |
+| `re_observation` (batch) | 18 | **18** | 0 | 0 | 100.0 % | `DUPLICATE_FLIGHT` |
+| `missing_country` | 50 | 0 | **50** | 0 | 0 % | — (imputed from `dim_airport`) |
+| `dirty_airport_name` | 33 | 0 | **33** | 0 | 0 % | — (absorbed by `normalize_airport_key`) |
+| **Total (injected defects)** | **440** | **355 (80.7 %)** | **83 (18.9 %)** | **2 (0.5 %)** | | |
 
 Reading this table honestly:
 
-- **380 / 469 = 81.0 %** of injected defects are detected *and logged*.
-- **87 / 469 = 18.6 %** are *absorbed*. This is not a failure — it is the standardisation and
+- **355 / 440 = 80.7 %** of injected defects are detected *and logged*.
+- **83 / 440 = 18.9 %** are *absorbed*. This is not a failure — it is the standardisation and
   dimension layers doing their job. A country field that is blank in the source is recovered
   from the matched airport's dimension row; an airport name with stray whitespace and an
   `国际机场` suffix is resolved by the symmetric key function. **Neither is logged**, which is
   the honest cost of a silent repair: the pipeline is *correct* but not *fully auditable* for
   these two classes. Closing that gap is the first item of future work (§11).
-- **2 / 469 = 0.4 %** are genuinely missed. Both are the same pattern: `dep_actual = "--"` on a
+- **2 / 440 = 0.5 %** are genuinely missed. Both are the same pattern: `dep_actual = "--"` on a
   flight whose status is `延误` or `提前`. The rule `MISSING_ACTUAL_TIME` fires only for
   `DEPARTED`/`ARRIVED`, and `MISSING_TIME` covers only *scheduled* fields, so a missing actual
   time on a delayed-but-not-yet-departed flight is invisible. The fix is a one-line scope
@@ -646,24 +830,37 @@ Reading this table honestly:
   the evaluation quantifies it: those two classes are structurally unrecoverable-at-the-row-level
   and are instead handled by the dimension layer.
 
+**Specificity.** Of the 7,188 records that carried no injected defect, **13** produced findings —
+a 0.18 % flag rate. These are genuine, not artefacts: 7 × `DELAY_OUT_OF_RANGE` (the simulator's
+"extreme" branch genuinely assigns delays of up to 25 hours, some of which breach the 24-hour
+plausibility bound) and 6 × `ARRIVAL_BEFORE_DEPARTURE`. The rule engine therefore fires on
+phenomena that the injector did not place, which is the check against a circular evaluation.
+
+> **A note on the evaluation harness itself.** The summary line of
+> `scripts/eval_defect_coverage.py` originally included records carrying *no* injected defect in
+> the denominator, which reports an alarm rate rather than a detection rate. The script now
+> totals the injected-defect classes separately and prints the clean-record figure as the
+> specificity check. The measurement was wrong before the fix; the numbers above are the
+> corrected ones.
+
 ### 7.6 Downstream metric sanity
 
 | Metric | Value | Interpretation |
 |---|---|---|
-| Punctuality rate (`ON_TIME`) | 60.76 % (4,564) | ≈ 62 % expected — the simulator's 55 % on-time branch **plus** its 7 % light-delay branch (5–14 min, below the 15 min threshold), less last-day flights still in the *planned* state |
-| Delay rate (`DELAYED`) | 22.86 % (1,717) | ≈ 27 % of flights are assigned a ≥ 15 min delay by the simulator's three delayed branches (21 % + 4.5 % + 1.5 %); the observed rate is lower because the 225 midnight-affected rows below are re-classified as `EARLY`, and last-day planned flights have no delay at all |
-| Early (`EARLY`) | 661 (8.8 %) | ≈ 6 % early branch **plus** the 225 midnight-affected rows — an independent confirmation of that artefact's size |
-| Cancelled | 381 (5.07 %) | Matches the 5 % cancellation branch |
-| `UNKNOWN` delay class | 188 (2.5 %) | Last-day flights still in the *planned* state (25 % of one day's schedule) plus cancellations without an actual time |
-| Mean departure delay | 5.22 min | **Contaminated** — see the note below; 38.25 min over the 6,717 unaffected rows |
-| Max departure delay | 1,424 min | The extreme branch — 23.7 h, and correctly flagged `DELAY_OUT_OF_RANGE` |
-| Mean arrival delay | 66.81 min | 54.77 min over the same 6,717 rows; the raw mean is inflated by the same effect |
-| Mean scheduled duration | 186.37 min | International flights dominate the route mix (268 / 268 routes are international) |
+| Punctuality rate (`ON_TIME`) | 60.78 % (4,571) | ≈ 62 % expected — the simulator's 55 % on-time branch **plus** its 7 % light-delay branch (5–14 min, below the 15 min threshold), less last-day flights still in the *planned* state |
+| Delay rate (`DELAYED`) | 23.59 % (1,774) | ≈ 27 % of flights are assigned a ≥ 15 min delay by the simulator's three delayed branches (21 % + 4.5 % + 1.5 %); the observed rate is lower because the 197 midnight-affected rows below are re-classified as `EARLY`, and last-day planned flights have no delay at all |
+| Early (`EARLY`) | 659 (8.8 %) | ≈ 6 % early branch **plus** the 197 midnight-affected rows — an independent confirmation of that artefact's size |
+| Cancelled | 336 (4.47 %) | Matches the 5 % cancellation branch (last-day planned flights have no delay at all) |
+| `UNKNOWN` delay class | 180 (2.4 %) | Last-day flights still in the *planned* state (25 % of one day's schedule) plus cancellations without an actual time |
+| Mean departure delay | 12.76 min | **Contaminated** — see the note below; 40.98 min over the 6,807 unaffected rows (7,004 with delay value − 197 affected) |
+| Max departure delay | 1,437 min | The extreme branch — 23.95 h, and correctly flagged `DELAY_OUT_OF_RANGE` |
+| Mean arrival delay | 68.99 min | 57.94 min over the same unaffected rows; the raw mean is inflated by the same effect |
+| Mean scheduled duration | 186.60 min | International flights dominate the route mix (268 / 268 routes are international) |
 | Distinct carriers with traffic | 33 of 54 | The remaining carriers appear only as prefixes, not as assigned carriers |
 | Distinct departure airports | 42 of 86 | Chinese airports appear as arrivals, ASEAN airports as departures |
 | Distinct `route_id` in DWD | 269 | 268 from `dim_route` + 1 pseudo-route created by rows whose airport was unresolvable — a visible, intentional trace of D6 |
 
-The last row deserves a note rather than a footnote: 46 rows with an unresolvable airport
+The last row deserves a note rather than a footnote: 36 rows with an unresolvable airport
 produce a synthetic `route_id` (the hash of an empty origin code). This is a **deliberate
 design choice** — those rows are not silently dropped, and they are simultaneously flagged
 (`UNKNOWN_AIRPORT`) and visible in the route grain. The cost is one extra pseudo-route in a
@@ -677,10 +874,10 @@ The simulator writes the actual *arrival* with a day marker (`23:50+1`) but the 
 *departure* without one. When a flight's actual departure crosses midnight — a late-night
 scheduled departure combined with a large delay — the value arrives as a bare `HH:MM` that is
 genuinely ambiguous, and the pipeline resolves it to the flight date, yielding a spuriously
-*early* departure. **225 rows (3.0 % of DWD)** are affected, each carrying a departure delay
-below −200 min, which pulls the mean departure delay down from 38.25 min to 5.22 min and the
-mean arrival delay up from 54.77 min to 66.81 min (the true departure-to-arrival gap is
-≈ 16.5 min, matching the simulator's 0–25 min arrival-lag model; the raw 61.7 min gap is the
+*early* departure. **197 rows (2.6 % of DWD)** are affected, each carrying a departure delay
+below −200 min, which pulls the mean departure delay down from 40.98 min to 12.76 min and the
+mean arrival delay up from 57.94 min to 68.99 min (the true departure-to-arrival gap is
+≈ 17 min, matching the simulator's 0–25 min arrival-lag model; the raw 56.2 min gap is the
 artefact).
 
 Two things follow, and both are stated as findings rather than caveats:
@@ -705,8 +902,22 @@ Two things follow, and both are stated as findings rather than caveats:
 | `tests/test_standards.py` | 62 | Text/flight-number/airport/airline normalisation; time parsing across all formats and error classes; status mapping; delay and duration maths; hash determinism |
 | `tests/test_cleaning.py` | 23 | End-to-end transformation; alias resolution; missing-value handling; illegal-field handling; duplicate handling; second-observation update semantics |
 | `tests/test_quality.py` | 22 | Each rule fires when it should and stays silent when it should not; severity and scope assignment; batch duplicate detection |
+| `tests/test_quality_catalog.py` | 23 | Rule-catalogue completeness; accuracy rules must remain `SKIPPED`; error-rate definition |
 | `tests/test_pipeline.py` | 20 | ODS idempotency; DWD de-duplication; DWS aggregate idempotency; watermark-based incremental behaviour; failed-batch trace; source abstraction |
-| **Total** | **127** | All passing |
+| `tests/test_incremental_reliability.py` | 35 | Lookback window; empty/all-quarantined watermark semantics; INSERT/UPDATE/UNCHANGED; per-layer rollback; post-commit log failure; schema migration |
+| `tests/test_reliability_audit.py` | 16 | DQ result keys; all-quarantined repeat reads; post-commit log recovery; batch-id multi-process uniqueness and collision retry |
+| `tests/test_metric_catalog.py` | 10 | Metric catalogue completeness, real source tables/columns, idempotent sync |
+| `tests/test_model_audit.py` | 11 | Dimension/fact checks, DWD↔DWS↔ADS reconciliation, warnings for dirty data |
+| `tests/test_analytics_upgrade.py` | 13 | New DWS/ADS metrics, role-specific airport rates, region OD, historical rebuild/backfill, rebuild rollback and dimension rename |
+| `tests/test_rebuild_correctness.py` | 7 | Date-scoped delete-before-insert: quarantine repair, DWD delete, route removal, empty-date clear, mid-failure rollback |
+| `tests/test_dimensions.py` | 3 | Airport alias/name-code conflict detection |
+| `tests/test_ingestion.py` | 20 | Retry classification, exponential backoff, task status, timeout handling, fingerprint-based skip |
+| `tests/test_monitoring.py` | 23 | Ingestion/quality/freshness metrics; alert de-duplication and recovery |
+| `tests/test_metadata.py` | 23 | Lineage tracing, impact analysis, schema evolution, partition registry |
+| `tests/test_ads.py` | 13 | ADS metric correctness, coverage denominator, rebuild idempotency |
+| `tests/test_star_schema.py` | 14 | Date/region dimensions, three new DWS themes, layer-level job log, transaction rollback, quarantine replay |
+| `tests/test_scheduler.py` | 7 | Job registration and failure isolation (skipped without APScheduler) |
+| **Total** | **345** | All passing |
 
 ---
 
@@ -763,7 +974,7 @@ the rule engine should be treated as a high-precision baseline, not as a complet
    defect-free records (§7.5).
 6. **A production-shaped engineering surface**: one CLI, two database dialects from one schema
    definition, environment-driven configuration with credential redaction, batch logging,
-   watermarked incremental execution, and 127 passing tests.
+   watermarked incremental execution, and 345 passing tests.
 
 ---
 
@@ -813,7 +1024,7 @@ under a new batch id duplicates findings — a consequence of the current audit 
 pipeline's correctness. (iv) The configuration key `min_flight_duration_min` (30) is declared
 but never wired into the duration rule, whose lower bound is therefore 0 rather than 30.
 
-**L8 — Scale.** The workload is 7.6 k rows in 3.3 s. The design extrapolates (the aggregation
+**L8 — Scale.** The workload is 7.6 k rows in ~7 s. The design extrapolates (the aggregation
 layer is vectorised with pandas and the fact lookup is chunked to respect SQL parameter limits),
 but no benchmark above ~10⁶ rows has been run, and the DWD recomputation strategy trades
 write amplification for correctness — a deliberate choice that would need revisiting at scale.
@@ -841,9 +1052,10 @@ extensions for graduate study in data science or computer science.
 | **F3** | **Schema matching for the upstream collector.** The catalogue is a fragile contract; implement Rahm & Bernstein-style schema matching (plus embedding-based matching) to detect drift and propose column/alias mappings automatically. | Addresses L6 and the long-term fragility of hard-coded aliases. |
 | **F4** | **Probabilistic delay modelling.** With real observations, fit hierarchical delay distributions per route × carrier × season, and report *predictive* (rather than descriptive) punctuality intervals. | Turns the DWS layer from a retrospective report into a forecasting substrate. |
 | **F5** | **CDC-based incremental ingestion.** Replace date watermarks with change-data-capture on the collector's `update_time`, enabling intra-day refresh and exactly-once semantics at the transaction level. | Removes the one-day latency of date-based watermarks. |
-| **F6** | **Data contracts and quality gates.** Emit a machine-readable contract (schema, expected ranges, freshness SLO) per dataset; fail or quarantine batches that violate it. | Extends the anomaly trail into a preventive control rather than a detective one. |
+| **F6** | **Data contracts and quality gates.** Emit a machine-readable contract (schema, expected ranges, freshness SLO) per dataset; fail or quarantine batches that violate it. Record-level quarantine and replay are implemented (`dq_quarantine`, `quarantine --requeue`); batch-level contracts remain future work. | Extends the anomaly trail into a preventive control rather than a detective one. |
 | **F7** | **Lakehouse migration.** Partition `dwd_flight` by `flight_date` in Parquet, serve via DuckDB/Trino, and keep the SQLite/MySQL path for local development. | Enables the scale needed for F4 and F5. |
 | **F8** | **Human-in-the-loop correction.** Route each anomaly to a reviewer; write the accepted correction back into `airport_overrides.csv` / `airport_aliases.csv`; re-measure the detection rate. | Closes the loop between the quality layer and the reference layer — the same loop that fixed D3, but at scale. |
+| **F9** | **StarRocks OLAP stage.** Map `dwd_flight` to a Duplicate/Primary Key model, date-partition the aggregate tables, bucket by route/carrier, and benchmark identical SQL against the SQLite path. | Demonstrates partitioning, bucketing, and materialised-view optimisation without introducing Spark/Flink prematurely. |
 
 ---
 
@@ -854,10 +1066,13 @@ git clone <repository> && cd AeroData-Pipeline
 pip install -r requirements.txt
 
 python -m aerodata.cli --config config/local.json init-db    # schema + dimensions
-python -m aerodata.cli --config config/local.json run --source simulator   # ~3.3 s
+python -m aerodata.cli --config config/local.json run --source simulator   # ~7 s
 python -m aerodata.cli --config config/local.json run --source simulator   # idempotency check
+python -m aerodata.cli --config config/local.json rebuild-aggregates     # date-scoped DWS/ADS rebuild
+python -m aerodata.cli --config config/local.json model-check           # dimension/fact/aggregate audit
+python -m aerodata.cli --config config/local.json metrics               # metric catalogue
 python -m aerodata.cli --config config/local.json stats
-python -m pytest -q                                          # 127 passed
+python -m pytest -q                                          # 345 passed
 python scripts/eval_defect_coverage.py                       # §7.5 table
 ```
 
@@ -923,10 +1138,12 @@ Two details are worth recording because they are easy to misread:
 
 > **AeroData Pipeline** — governed, layered ETL for aviation operations data (Python, pandas,
 > SQLite/MySQL). Built a source-agnostic ODS→DWD→DWS warehouse over 269 real ASEAN–China
-> routes: 11 tables from one dialect-portable schema, a 15-rule data-quality engine that logs
-> every defect with its raw and normalised value, and two independent identity mechanisms
+> routes: 31 tables from one dialect-portable star schema (5 conformed dimensions, 5 daily
+> aggregate facts, 4 application marts, and a 21-metric catalogue with explicit formulas),
+> an 18-rule data-quality catalogue (15 executable) that logs every defect
+> with its raw and normalised value, and two independent identity mechanisms
 > (content hash + business key) making the pipeline bit-for-bit idempotent. Verified on a
-> 7,626-row workload (3.3 s end-to-end, 127 tests passing) and instrumented it with an
+> 7,628-row workload (~7 s end-to-end, 345 tests passing) and instrumented it with an
 > injector-based evaluation harness that measures per-defect-class detection (81 %),
 > absorption (19 %) and a documented 0.4 % miss rate.
 
@@ -934,7 +1151,7 @@ Two details are worth recording because they are easy to misread:
 
 - Designed and implemented a layered ODS/DWD/DWS ETL pipeline in Python that turns raw
   scraped flight records into analysis-ready facts and aggregates, validated end-to-end on a
-  7,626-row / 269-route workload (3.3 s, 127 passing tests).
+  7,628-row / 269-route workload (~7 s, 345 passing tests).
 - Engineered replay safety with two complementary identities — a content hash for repeated
   collection and a business key for repeated observation — so that re-running a batch inserts
   nothing and reproduces every aggregate exactly.
@@ -972,22 +1189,31 @@ Two details are worth recording because they are easy to misread:
 
 本项目作为采集器的下游，交付三件事：
 
-1. **分层数仓（ODS/DWD/DWS）**，共 11 张表、同一份表结构渲染出 SQLite 与 MySQL 两套 DDL；
+1. **分层数仓（ODS/DWD/DWS/ADS）**，共 31 张表、同一份表结构渲染出 SQLite 与 MySQL 两套 DDL；
+   星型模型含日期/区域/机场/航司/航线五个维度，以及航班明细事实与五个日期主题汇总事实。
    维度层由可版本化的参考文件装载，人工修正写进 `airport_overrides.csv`——
    航线清单把斗湖的 IATA 码误写成塔瓦乌的 `TWU`，一行修正同时修好两个机场
    （斗湖归并为沙巴 `BKI` 的别名，塔瓦乌补上 `TWU`）。
-2. **15 条质量规则**（14 条行级 + 1 条批次级），每条异常留痕：规则编码、严重度、字段、
-   原始值、标准化值、处理说明。清洗层负责「把数据改对」，质量层负责「把改不好的记下来」。
+2. **18 条规则目录**（其中 15 条可执行：14 条行级 + 1 条批次级；3 条 Accuracy 规则
+   在缺少外部真值时显式 SKIPPED）。每条异常留痕：规则编码、严重度、字段、
+   原始值、标准化值、处理说明。清洗层负责「把数据改对」，质量层负责「把改不好的记下来」，
+   隔离区负责「修好映射后重放」。
 3. **可复现的评估**：仿真源按 11 类缺陷注入脏数据，逐类统计检出/消解/漏检，
    而不是笼统地宣称「能发现脏数据」。
 
-实测（本地 SQLite，14 天 × 269 条航线，7,626 条源端记录）：耗时 3.3 s，
-DWD 7,511 行、DWS 日汇总 1,307 行、航线汇总 3,745 行，异常密度 6.27%；
-**第二次运行 ODS 新增 0 行、DWD 更新 7,511 行、汇总完全一致**——幂等由
+实测（本地 SQLite，14 天 × 269 条航线，7,628 条源端记录）：
+DWD 7,520 行、DWS 日汇总 1,291 行、航线汇总 3,747 行，异常密度 6.00%；
+**第二次运行 ODS 新增 0 行、DWD 未变化 7,520 行（不执行无意义 UPDATE）、汇总完全一致**——幂等由
 「内容哈希（同一观测）+ 业务主键（同一航班状态推进）」两套身份共同保证。
-缺陷评估：469 条注入缺陷中 380 条（81.0%）被检出并记录，87 条（18.6%）被标准化或维表
-补齐而吸收，2 条（0.4%）漏检——漏检的两条与漏检原因均已在报告中写明。
+DWD 的业务字段比较会排除 `created_at` / `updated_at` / `batch_id`，
+因此"每次运行时间戳不同"不会被误判为真实更新。
+增量采用"业务日期水位 + 可配置回溯窗口（默认 3 天）"，空批次与全隔离批次不推进水位；
+它不是 CDC，超过窗口的迟到数据仍可能遗漏。
+缺陷评估：440 条注入缺陷中 355 条（80.7%）被检出并记录，83 条（18.9%）被标准化或维表
+补齐而吸收，2 条（0.5%）漏检——漏检的两条与漏检原因均已在报告中写明
+（评估窗口固定为 2026-12-01；仿真源的绝对条数会随运行日期浮动）。
 
 **边界（诚实说明）**：默认数据源是仿真源，只有航线清单是真实的，航班明细是合成的，
 因此文中所有结论都是关于**流水线行为**的，不构成对真实航班准点率的主张；
-MySQL 后端代码完整但本机到采集器库网络不通，尚未在真实实例上跑通，SQLite 后端已全量验证。
+MySQL 后端代码完整但本机到采集器库网络不通，尚未在真实实例上跑通，SQLite 后端已全量验证；
+增量回溯是有限窗口补读，不是 CDC；`flight_id` 含计划起飞时间，计划变更会生成新的业务主键。

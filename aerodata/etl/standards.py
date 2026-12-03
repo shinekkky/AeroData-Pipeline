@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -394,4 +395,16 @@ def build_route_id(dep_airport_code: str, arr_airport_code: str) -> str:
 
 
 def build_batch_id(source_name: str, moment: datetime) -> str:
-    return f"{source_name}_{moment.strftime('%Y%m%d%H%M%S')}"
+    """生成批次号：``<源名前缀>_<秒级时间戳>_<随机后缀>``。
+
+    只靠秒级时间戳在"同一秒并发执行两次"时会撞号，因此追加 8 位随机后缀。
+    结果长度固定不超过 32 字符，与 ``batch_id VARCHAR(32)`` 的列宽一致：
+
+    * 源名前缀最多 8 字符（非字母数字会被剔除）
+    * 时间戳 14 字符
+    * 随机后缀 8 字符
+    * 两个下划线 2 字符
+    """
+    prefix = re.sub(r"[^0-9A-Za-z]", "", source_name or "src")[:8] or "src"
+    token = uuid.uuid4().hex[:8]
+    return f"{prefix}_{moment.strftime('%Y%m%d%H%M%S')}_{token}"

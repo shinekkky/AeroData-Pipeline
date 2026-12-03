@@ -118,18 +118,12 @@ class FlightTransformer:
         # 1) 航班日期
         raw_date = normalize_text(raw.get("flight_date"))
         flight_date = self._parse_date(raw_date)
-        if flight_date is None:
+        date_missing = flight_date is None
+        if date_missing:
             flight_date = self.default_date
-            anomalies.append(
-                self._anomaly(
-                    "MISSING_REQUIRED_FIELD",
-                    "航班日期缺失或不可解析，已回退到采集日期",
-                    field_name="flight_date",
-                    raw_value=raw_date,
-                    flight_no=normalize_flight_no(raw.get("flight_no")),
-                    stat_date=flight_date,
-                )
-            )
+            # 异常在下面（拿到 flight_id 之后）再挂上：
+            # 规则级"受影响行数"是按 flight_id 去重的，
+            # 这里若不带 flight_id，同一行会被算成多行受影响。
 
         # 2) 航班号
         flight_no = normalize_flight_no(raw.get("flight_no"))
@@ -223,6 +217,20 @@ class FlightTransformer:
         row["_airline_prefix"] = prefix
         row["_known_airline_prefix"] = prefix_known
 
+        # 航班日期缺失的异常：等 flight_id 算出来再挂，保证能按行去重
+        if date_missing:
+            anomalies.append(
+                self._anomaly(
+                    "MISSING_REQUIRED_FIELD",
+                    "航班日期缺失或不可解析，已回退到采集日期",
+                    field_name="flight_date",
+                    raw_value=raw_date,
+                    flight_no=flight_no,
+                    stat_date=flight_date,
+                    flight_id=str(row["flight_id"]),
+                )
+            )
+
         # 状态本身异常（缺失/无法识别）
         if status.error == "missing":
             anomalies.append(
@@ -233,6 +241,7 @@ class FlightTransformer:
                     raw_value=normalize_text(raw.get("status")),
                     flight_no=flight_no,
                     stat_date=flight_date,
+                    flight_id=str(row["flight_id"]),
                 )
             )
         elif status.error == "unknown":
@@ -244,6 +253,7 @@ class FlightTransformer:
                     raw_value=row["flight_status_raw"],
                     flight_no=flight_no,
                     stat_date=flight_date,
+                    flight_id=str(row["flight_id"]),
                 )
             )
 
@@ -257,6 +267,7 @@ class FlightTransformer:
                     normalized_value=flight_no,
                     flight_no=flight_no,
                     stat_date=flight_date,
+                    flight_id=str(row["flight_id"]),
                 )
             )
 
@@ -306,6 +317,7 @@ class FlightTransformer:
         normalized_value: str = "",
         flight_no: str = "",
         stat_date: date | None = None,
+        flight_id: str = "",
     ) -> Anomaly:
         rule = RULES_BY_CODE[rule_code]
         return Anomaly(
@@ -316,6 +328,7 @@ class FlightTransformer:
             raw_value=raw_value,
             normalized_value=normalized_value,
             message=message,
+            flight_id=flight_id,
             flight_no=flight_no,
             stat_date=stat_date,
         )
@@ -360,3 +373,23 @@ DWD_COLUMNS: tuple[str, ...] = (
 def dwd_values(row: dict[str, Any]) -> list[Any]:
     """按 :data:`DWD_COLUMNS` 取出待写入的值（诊断字段自动剔除）。"""
     return [row.get(column) for column in DWD_COLUMNS]
+
+
+#: 判断"真实更新"时要比较的业务字段。
+#:
+#: 排除三类字段：
+#: * ``flight_id`` —— 业务主键，不参与比较；
+#: * ``batch_id``  —— 纯技术字段，记录"最近一次写入该行的批次"；
+#: * ``created_at`` / ``updated_at`` —— 每次运行都会变化的时间戳，
+#:   用它们比较会把所有重复数据都误判成 UPDATE。
+DWD_COMPARE_COLUMNS: tuple[str, ...] = tuple(
+    column
+    for column in DWD_COLUMNS
+    if column not in {"flight_id", "batch_id", "created_at", "updated_at"}
+)
+
+#: UPSERT 时允许覆盖的列：保留原始 ``created_at``，其余（含 batch_id / updated_at）
+#: 在真实更新时刷新。``flight_id`` 是冲突键，由 Database.upsert 自动排除。
+DWD_UPDATE_COLUMNS: tuple[str, ...] = tuple(
+    column for column in DWD_COLUMNS if column not in {"flight_id", "created_at"}
+)

@@ -160,7 +160,10 @@ class Test增量与水位:
 
     def test_增量跳过旧日期(self, db: Database, pipeline_config, sample_records) -> None:
         run(db, pipeline_config, sample_records)
-        result = run(db, pipeline_config, [sample_records[0]], incremental=True)
+        # 水位是 2026-01-16，默认回溯窗口 3 天 → since=2026-01-13。
+        # 2026-01-01 在窗口之外，数据源应直接过滤掉。
+        old = make_record(flight_no="SQ999", flight_date="2026-01-01")
+        result = run(db, pipeline_config, [old], incremental=True)
         assert result.source_row_cnt == 0
 
     def test_批次日志留痕(self, db: Database, pipeline_config, sample_records) -> None:

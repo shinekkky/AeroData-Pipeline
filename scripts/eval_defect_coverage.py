@@ -152,14 +152,19 @@ def main() -> int:
     header = f"{'缺陷类型':<26}{'条数':>7}{'检出':>8}{'消解':>8}{'漏检':>8}  检出率"
     print(header)
     print("-" * len(header))
+
+    # 合计只统计**注入了缺陷**的记录。"none" 是没有注入缺陷的干净记录，
+    # 把它算进分母会让检出率的分母变成全部记录——那是"告警率"不是"检出率"。
+    clean_kind = "none"
     total_detected = total_absorbed = total_unhandled = 0
     for kind in sorted(stats, key=lambda k: -stats[k]["total"]):
         counter = stats[kind]
         total = counter["total"]
         detected, absorbed, unhandled = counter["detected"], counter["absorbed"], counter["unhandled"]
-        total_detected += detected
-        total_absorbed += absorbed
-        total_unhandled += unhandled
+        if kind != clean_kind:
+            total_detected += detected
+            total_absorbed += absorbed
+            total_unhandled += unhandled
         rate = f"{100.0 * detected / total:6.1f}%" if total else "   -  "
         print(
             f"{kind:<26}{total:>7}{detected:>8}{absorbed:>8}{unhandled:>8}  {rate}"
@@ -168,9 +173,21 @@ def main() -> int:
     grand = total_detected + total_absorbed + total_unhandled
     print("-" * len(header))
     print(
-        f"{'合计':<24}{grand:>7}{total_detected:>8}{total_absorbed:>8}{total_unhandled:>8}"
-        f"  {100.0 * total_detected / grand:6.1f}%"
+        f"{'合计（注入缺陷）':<22}{grand:>7}{total_detected:>8}"
+        f"{total_absorbed:>8}{total_unhandled:>8}"
+        f"  {100.0 * total_detected / grand:6.1f}%" if grand else "（无注入缺陷）"
     )
+
+    # 特异性检查：干净记录上自发产生的告警，证明规则不是只在复述注入器
+    clean = stats.get(clean_kind)
+    if clean:
+        clean_total = clean["total"]
+        clean_flagged = clean["detected"]
+        rate = f"{100.0 * clean_flagged / clean_total:6.2f}%" if clean_total else "   -  "
+        print(
+            f"\n无注入缺陷的记录 {clean_total} 条，其中 {clean_flagged} 条产生了告警"
+            f"（{rate}）—— 这是特异性检查：规则命中了注入器没有植入的现象。"
+        )
     print()
     print("各缺陷类型命中的规则：")
     for kind in sorted(rules_by_kind):

@@ -36,6 +36,9 @@ class Database:
         if self.dialect not in {"sqlite", "mysql"}:
             raise DatabaseError(f"不支持的数据库方言: {self.dialect}")
         self._conn: Any = None
+        #: 事务嵌套深度。>0 时 execute/execute_many 不自动提交，
+        #: 由 transaction() 统一提交或回滚。
+        self._tx_depth = 0
 
     # -- 连接管理 ---------------------------------------------------------
     def connect(self) -> "Database":
@@ -93,14 +96,22 @@ class Database:
         return sql.replace("?", "%s")
 
     # -- 执行 -------------------------------------------------------------
+    def _commit_if_needed(self) -> None:
+        if self._tx_depth == 0:
+            self.conn.commit()
+
+    def _rollback_if_needed(self) -> None:
+        if self._tx_depth == 0:
+            self.conn.rollback()
+
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> int:
         cur = self.conn.cursor()
         try:
             cur.execute(self._translate(sql, params is not None), tuple(params or ()))
-            self.conn.commit()
+            self._commit_if_needed()
             return cur.rowcount
         except Exception as exc:  # noqa: BLE001 - 统一包装成领域异常
-            self.conn.rollback()
+            self._rollback_if_needed()
             raise DatabaseError(f"SQL 执行失败: {exc}\nSQL: {sql[:500]}") from exc
         finally:
             cur.close()
@@ -111,10 +122,10 @@ class Database:
         cur = self.conn.cursor()
         try:
             cur.executemany(self._translate(sql, True), [tuple(r) for r in rows])
-            self.conn.commit()
+            self._commit_if_needed()
             return cur.rowcount
         except Exception as exc:  # noqa: BLE001
-            self.conn.rollback()
+            self._rollback_if_needed()
             raise DatabaseError(f"批量执行失败: {exc}\nSQL: {sql[:500]}") from exc
         finally:
             cur.close()
@@ -211,12 +222,24 @@ class Database:
     # -- 事务 -------------------------------------------------------------
     @contextmanager
     def transaction(self) -> Iterator["Database"]:
+        """把一组读写包成一个原子批次。
+
+        事务内 ``execute`` / ``execute_many`` 不再逐条提交；整个代码块
+        全部成功才提交，任一步抛异常就整体回滚。支持嵌套调用（只有最外层
+        负责提交/回滚），方便上层编排与下层函数各自表达事务意图。
+        """
+        self._tx_depth += 1
         try:
             yield self
-            self.conn.commit()
         except Exception:
-            self.conn.rollback()
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                self.conn.rollback()
             raise
+        else:
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                self.conn.commit()
 
 
 def connect(config: DbConfig) -> Database:

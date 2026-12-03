@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aerodata-pipeline"
-version = "0.1.0"
-description = "航空数据治理与数仓分层 ETL 流水线（ODS / DWD / DWS + 数据质量规则）"
+version = "0.2.0"
+description = "航空数据治理与数仓分层 ETL 流水线（ODS / DWD / DWS / ADS + 数据质量 + 采集编排 + 监控）"
 requires-python = ">=3.10"
 dependencies = [
     "pandas>=2.0",
@@ -14,6 +14,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# 调度与看板是可选能力：没装也不影响 ETL 与采集，
+# 对应模块会优雅降级（调度器给出安装提示，看板给出提示后退出）。
+schedule = ["APScheduler>=3.10"]
+dashboard = ["streamlit>=1.30", "altair>=5.0"]
+all = ["APScheduler>=3.10", "streamlit>=1.30", "altair>=5.0"]
 
 [project.scripts]
 aerodata = "aerodata.cli:main"

@@ -22,7 +22,7 @@ jobs:
           cache: pip
 
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,schedule,dashboard]"
 
       - name: Unit tests
         run: python -m pytest
@@ -32,3 +32,22 @@ jobs:
           python -m aerodata.cli --config config/local.json init-db
           python -m aerodata.cli --config config/local.json run --source simulator
           python -m aerodata.cli --config config/local.json stats
+          # 采集编排：重试 / 超时 / 任务状态 / 源端更新检测
+          python -m aerodata.cli --config config/local.json ingest simulator
+          # 监控巡检与告警
+          python -m aerodata.cli --config config/local.json monitor
+          # 元数据：血缘 / Schema 演进 / 分区
+          python -m aerodata.cli --config config/local.json sync
+          python -m aerodata.cli --config config/local.json lineage
+          python -m aerodata.cli --config config/local.json schema-check
+
+      - name: Dashboard smoke test
+        run: |
+          python - <<'PY'
+          from streamlit.testing.v1 import AppTest
+          at = AppTest.from_file("aerodata/monitoring/dashboard.py", default_timeout=120)
+          at.run()
+          assert not at.exception, [str(e.value) for e in at.exception]
+          assert len(at.get("vega_lite_chart")) > 0
+          print("dashboard OK")
+          PY

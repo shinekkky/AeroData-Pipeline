@@ -1,3 +1,10 @@
 pandas>=2.0
 PyMySQL>=1.1
 pytest>=8.0
+
+# 可选能力（不装也能跑通 ETL / 采集 / 质量 / 监控巡检）
+#   调度：pip install APScheduler
+#   看板：pip install streamlit altair
+APScheduler>=3.10
+streamlit>=1.30
+altair>=5.0

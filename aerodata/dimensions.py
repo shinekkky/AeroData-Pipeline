@@ -13,9 +13,9 @@ from __future__ import annotations
 import csv
 import json
 from collections import OrderedDict
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .db.engine import Database
 from .etl.standards import (
@@ -76,6 +76,122 @@ def load_airport_aliases(reference_dir: Path = REFERENCE_DIR) -> dict[str, dict[
     }
 
 
+def load_regions(reference_dir: Path = REFERENCE_DIR) -> list[dict[str, str]]:
+    """国家/地区 → 大区映射。"""
+    rows = []
+    for row in _read_csv(reference_dir / "regions.csv"):
+        if not row.get("country_code") or not row.get("region_code"):
+            continue
+        rows.append(
+            {
+                "country_code": row["country_code"].upper(),
+                "country": row.get("country", ""),
+                "region_code": row["region_code"].upper(),
+                "region_name": row.get("region_name", ""),
+                "region_type": row.get("region_type", "大区"),
+                "parent_region": row.get("parent_region", ""),
+            }
+        )
+    return rows
+
+
+MONTH_NAMES = (
+    "", "一月", "二月", "三月", "四月", "五月", "六月",
+    "七月", "八月", "九月", "十月", "十一月", "十二月",
+)
+
+
+def date_dimension_rows(start: date, end: date, now: datetime | None = None) -> list[dict[str, Any]]:
+    """生成 ``[start, end]`` 闭区间内每一天的日期维度行。"""
+    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    rows: list[dict[str, Any]] = []
+    current = start
+    while current <= end:
+        iso = current.isocalendar()
+        rows.append(
+            {
+                "date_key": int(current.strftime("%Y%m%d")),
+                "full_date": current.isoformat(),
+                "year": current.year,
+                "quarter": (current.month - 1) // 3 + 1,
+                "month": current.month,
+                "week": iso[1],
+                "day": current.day,
+                "day_of_week": current.isoweekday(),
+                "is_weekend": 1 if current.isoweekday() >= 6 else 0,
+                "month_name": MONTH_NAMES[current.month],
+                "updated_at": stamp,
+            }
+        )
+        current += timedelta(days=1)
+    return rows
+
+
+def write_date_dimension(
+    db: Database, start: date, end: date, now: datetime | None = None
+) -> int:
+    """把日期区间写入 ``dim_date``。"""
+    if end < start:
+        return 0
+    rows = date_dimension_rows(start, end, now)
+    return db.upsert(
+        "dim_date",
+        (
+            "date_key",
+            "full_date",
+            "year",
+            "quarter",
+            "month",
+            "week",
+            "day",
+            "day_of_week",
+            "is_weekend",
+            "month_name",
+            "updated_at",
+        ),
+        [
+            [
+                r["date_key"],
+                r["full_date"],
+                r["year"],
+                r["quarter"],
+                r["month"],
+                r["week"],
+                r["day"],
+                r["day_of_week"],
+                r["is_weekend"],
+                r["month_name"],
+                r["updated_at"],
+            ]
+            for r in rows
+        ],
+        key_columns=["date_key"],
+    )
+
+
+def ensure_date_dimension(
+    db: Database, dates: Iterable[date | str], now: datetime | None = None
+) -> int:
+    """确保给定日期都存在日期维度行。
+
+    只补齐 ``[最早日期, 最晚日期]`` 这段区间——批次内日期是连续的，
+    区间补齐能保证按周/月聚合时不会出现空洞。
+    """
+    parsed: list[date] = []
+    for item in dates:
+        if isinstance(item, date):
+            parsed.append(item)
+            continue
+        text = str(item)[:10]
+        try:
+            parsed.append(date.fromisoformat(text))
+        except ValueError:
+            continue
+    if not parsed:
+        return 0
+    return write_date_dimension(db, min(parsed), max(parsed), now)
+
+
 def load_routes(routes_file: str | Path) -> list[dict[str, Any]]:
     """读取航线清单（兼容 BOM）。"""
     path = Path(routes_file)
@@ -105,6 +221,7 @@ def build_airport_rows(
     其余名称进别名表，这样"机场代码不统一"的问题在维度层就解决了。
     """
     aliases = aliases or {}
+    conflicts: list[dict[str, str]] = []
     # 1) 名称 -> 编码
     entries: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 
@@ -122,8 +239,20 @@ def build_airport_rows(
                 "country": normalize_text(country),
             }
             return
+        new_code = (iata or "").upper()
+        if entry["code"] and new_code and entry["code"] != new_code:
+            conflicts.append(
+                {
+                    "type": "name_code_conflict",
+                    "airport": name,
+                    "detail": (
+                        f"同一标准化机场名映射到不同编码 {entry['code']} / {new_code}；"
+                        f"保留先出现的 {entry['code']}，请用 override/alias 校正"
+                    ),
+                }
+            )
         if not entry["code"] and iata:
-            entry["code"] = iata.upper()
+            entry["code"] = new_code
         if not entry["city"] and city:
             entry["city"] = normalize_text(city)
         if not entry["country"] and country:
@@ -151,6 +280,18 @@ def build_airport_rows(
         key = normalize_airport_key(name)
         code = alias["airport_code"].upper()
         if key in entries:
+            old_code = entries[key].get("code") or ""
+            if old_code and old_code != code:
+                conflicts.append(
+                    {
+                        "type": "alias_override_conflict",
+                        "airport": name,
+                        "detail": (
+                            f"人工别名把 {old_code} 覆盖为 {code}；"
+                            "请确认是否与既有维表编码冲突"
+                        ),
+                    }
+                )
             entries[key]["code"] = code
         else:
             entries[key] = {
@@ -161,7 +302,6 @@ def build_airport_rows(
             }
 
     # 4) 按编码归并
-    conflicts: list[dict[str, str]] = []
     merged: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
     for key, entry in entries.items():
         code = entry["code"]
@@ -211,14 +351,28 @@ def build_airport_rows(
 
     # 6) 生成别名行
     alias_rows: list[dict[str, Any]] = []
-    seen_alias: set[str] = set()
+    seen_alias: dict[str, str] = {}
     for item in merged.values():
         names = [item["airport_name"], *item["alias_names"]]
         for name in names:
             norm = normalize_airport_key(name)
-            if not norm or norm in seen_alias:
+            if not norm:
                 continue
-            seen_alias.add(norm)
+            previous_code = seen_alias.get(norm)
+            if previous_code is not None:
+                if previous_code != item["airport_code"]:
+                    conflicts.append(
+                        {
+                            "type": "alias_code_conflict",
+                            "airport": name,
+                            "detail": (
+                                f"别名 {name!r} 同时指向 {previous_code} 与 "
+                                f"{item['airport_code']}；保留 {previous_code}"
+                            ),
+                        }
+                    )
+                continue
+            seen_alias[norm] = item["airport_code"]
             alias_rows.append(
                 {
                     "alias_name": name,
@@ -240,7 +394,21 @@ def build_airport_rows(
                 }
             )
 
-    return list(merged.values()), alias_rows, conflicts
+    # 同一冲突可能在多条航线上重复出现，去重后再返回，避免 init-db 刷屏
+    unique_conflicts: list[dict[str, str]] = []
+    seen_conflicts: set[tuple[str, str, str]] = set()
+    for conflict in conflicts:
+        key = (
+            conflict.get("type", ""),
+            conflict.get("airport", ""),
+            conflict.get("detail", ""),
+        )
+        if key in seen_conflicts:
+            continue
+        seen_conflicts.add(key)
+        unique_conflicts.append(conflict)
+
+    return list(merged.values()), alias_rows, unique_conflicts
 
 
 def build_route_rows(
@@ -285,8 +453,13 @@ def load_dimensions(
     reference_dir: Path = REFERENCE_DIR,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """装载机场 / 航空公司 / 航线三个维度表，返回各表写入行数。"""
-    stamp = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    """装载机场 / 航司 / 航线 / 区域 / 日期维度表，返回各表写入行数。
+
+    ``dim_date`` 默认种子运行当年（1 月 1 日 ~ 12 月 31 日）；流水线遇到
+    当年之外的航班日期时会通过 :func:`ensure_date_dimension` 自动补齐。
+    """
+    now = now or datetime.now()
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
     routes = load_routes(routes_file)
     country_map = load_country_map(reference_dir)
     overrides = load_airport_overrides(reference_dir)
@@ -435,5 +608,44 @@ def load_dimensions(
             for r in route_rows
         ],
         key_columns=["route_id"],
+    )
+
+    region_rows = load_regions(reference_dir)
+    for row in region_rows:
+        row["source"] = "regions"
+        row["created_at"] = stamp
+        row["updated_at"] = stamp
+    written["dim_region"] = db.upsert(
+        "dim_region",
+        (
+            "country_code",
+            "country",
+            "region_code",
+            "region_name",
+            "region_type",
+            "parent_region",
+            "source",
+            "created_at",
+            "updated_at",
+        ),
+        [
+            [
+                r["country_code"],
+                r["country"],
+                r["region_code"],
+                r["region_name"],
+                r["region_type"],
+                r["parent_region"],
+                r["source"],
+                r["created_at"],
+                r["updated_at"],
+            ]
+            for r in region_rows
+        ],
+        key_columns=["country_code"],
+    )
+
+    written["dim_date"] = write_date_dimension(
+        db, date(now.year, 1, 1), date(now.year, 12, 31), now
     )
     return written

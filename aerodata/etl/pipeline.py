@@ -232,6 +232,16 @@ class EtlPipeline:
         except ValueError:
             return None
 
+    def _config_flight_date_min(self) -> date | None:
+        """从配置解析业务日期下限，失败返回 None（由 standards 默认值兜底）。"""
+        raw = getattr(self.config, "flight_date_min", "") or ""
+        if not raw:
+            return None
+        try:
+            return date.fromisoformat(str(raw)[:10])
+        except ValueError:
+            return None
+
     def _resolve_since(self, incremental: bool, since: date | None) -> date | None:
         """计算本次采集的起始日期。
 
@@ -262,11 +272,14 @@ class EtlPipeline:
     ) -> bool:
         """判断一条记录是否足以证明"这个业务日期已经被有效处理"。
 
-        条件比"进没进 DWD"更严格：日期必须可解析、不能进隔离区，
+        条件比"进没进 DWD"更严格：日期必须可解析、在业务范围内、不能进隔离区，
         且构成业务主键的关键字段（航班号、起降机场、航司）必须可用。
-        这样一批全是脏数据的记录不会把水位错误地推到新日期。
+        这样一批全是脏数据的记录不会把水位错误地推到新日期，
+        也不会被超范围日期（如 2099）推到未来。
         """
         if self._raw_flight_date(record) is None:
+            return False
+        if not int(cleaned_row.get("date_valid") or 0):
             return False
         if detect_issues(record, cleaned_row):
             return False
@@ -392,6 +405,9 @@ class EtlPipeline:
                     early_threshold_min=self.config.early_threshold_min,
                     max_duration_min=self.config.max_flight_duration_min,
                     default_date=started_at.date(),
+                    today=started_at.date(),
+                    flight_date_min=self._config_flight_date_min(),
+                    future_date_days=self.config.future_date_days,
                 )
                 rows: list[dict[str, Any]] = []
                 unique_rows: list[dict[str, Any]] = []
@@ -495,9 +511,12 @@ class EtlPipeline:
                     job.output_count = len(unique_rows)
                     job.error_count = len(anomalies)
 
-                # 4) DWS 主题汇总：按本批次涉及的日期，从 DWD 全量重算
+                # 4) DWS 主题汇总：按本批次涉及的有效日期，从 DWD 全量重算
+                #    date_valid=0 的记录（占位日期 / 超范围日期）不参与重算，
+                #    避免为无效日期生成空分区，也避免污染 dim_date。
                 stat_dates = sorted(
-                    {str(r.get("flight_date"))[:10] for r in unique_rows if r.get("flight_date")}
+                    {str(r.get("flight_date"))[:10] for r in unique_rows
+                     if r.get("flight_date") and int(r.get("date_valid") or 0) == 1}
                 )
                 dates = [date.fromisoformat(d) for d in stat_dates]
                 result.stat_dates = stat_dates
@@ -675,9 +694,13 @@ class EtlPipeline:
 
         时效性规则需要知道"这批数据最新到哪一天"，因此这里从明细里
         取最大航班日期，再与运行当天比较，算出数据滞后天数。
+        无效日期（date_valid=0）不参与时效性计算，否则一条 2099 记录
+        会让"数据滞后天数"变成负数，时效性永远 PASS。
         """
         dates: list[date] = []
         for row in rows:
+            if not int(row.get("date_valid") or 0):
+                continue
             raw = str(row.get("flight_date") or "")[:10]
             try:
                 dates.append(date.fromisoformat(raw))

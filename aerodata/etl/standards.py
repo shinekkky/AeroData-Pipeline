@@ -232,6 +232,89 @@ def parse_flight_time(raw: object, base_date: date) -> TimeParseResult:
 
 
 # ---------------------------------------------------------------------------
+# 航班日期
+# ---------------------------------------------------------------------------
+#: 业务日期下限。早于此日期视为无效（``too_early``）。
+DATE_MIN: date = date(2000, 1, 1)
+
+#: 日期无法解析时写入 DWD 的占位日期。
+#:
+#: 选用 1900-01-01 而不是处理日期，原因有二：
+#:
+#: 1. 它不是处理日期，因此绝不会把"运行当天"伪装成真实业务日期；
+#: 2. 它是稳定常量——同一条日期缺失/非法记录跨日重复处理时，``flight_id``
+#:    不会因为占位日期变化而产生新的业务航班记录（日期漂移）。
+#:
+#: 占位日期写入 DWD 时必须同时置 ``date_valid=0``、``date_is_fallback=1``，
+#: 运营统计与增量水位都按 ``date_valid`` 过滤，不会把占位日期当成真实日期。
+FALLBACK_DATE: date = date(1900, 1, 1)
+
+#: 日期异常分类码（与 :mod:`aerodata.quality.rules` / :mod:`aerodata.quality.catalog` 对齐）
+DATE_ERROR_MISSING = "MISSING_FLIGHT_DATE"
+DATE_ERROR_INVALID = "INVALID_FLIGHT_DATE"
+DATE_ERROR_TOO_EARLY = "FLIGHT_DATE_TOO_EARLY"
+DATE_ERROR_TOO_FAR_FUTURE = "FLIGHT_DATE_TOO_FAR_FUTURE"
+
+
+@dataclass(frozen=True)
+class FlightDateResult:
+    """航班日期解析结果。
+
+    ``value`` 为可入库的日期（有效日期或占位日期）；``error`` 为 None 时表示
+    日期有效可参与运营统计。占位日期仅在 ``missing`` / ``invalid_format`` 时
+    使用，``value`` 取 :data:`FALLBACK_DATE`；``too_early`` / ``too_far_future``
+    保留解析出的真实日期（只是超出业务范围），便于追溯。
+    """
+
+    value: date
+    error: str | None = None  # missing / invalid_format / too_early / too_far_future
+    raw: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    @property
+    def is_fallback(self) -> bool:
+        """是否使用了占位日期（日期完全无法解析）。"""
+        return self.error in (DATE_ERROR_MISSING, DATE_ERROR_INVALID)
+
+
+def parse_flight_date(
+    raw: object,
+    today: date,
+    min_date: date = DATE_MIN,
+    future_days: int = 30,
+) -> FlightDateResult:
+    """解析源端航班日期，校验格式与业务范围。
+
+    返回的 ``value`` 始终非空（无法解析时取 :data:`FALLBACK_DATE`），
+    因此可以直接写入 ``NOT NULL`` 的 ``flight_date`` 列；是否参与运营统计
+    由 ``error`` 是否为 None 决定（等价于 ``date_valid``）。
+
+    * 缺失 / 格式无法识别 → ``FALLBACK_DATE`` + 对应错误码
+    * 早于 ``min_date`` → 解析出的日期 + ``too_early``
+    * 晚于 ``today + future_days`` → 解析出的日期 + ``too_far_future``
+    * 否则 → 解析出的日期 + ``None``（有效）
+    """
+    text = normalize_text(raw)
+    if not text:
+        return FlightDateResult(FALLBACK_DATE, DATE_ERROR_MISSING, text)
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d"):
+        try:
+            parsed = datetime.strptime(text[:10], fmt).date()
+        except ValueError:
+            continue
+        max_date = today + timedelta(days=int(future_days))
+        if parsed < min_date:
+            return FlightDateResult(parsed, DATE_ERROR_TOO_EARLY, text)
+        if parsed > max_date:
+            return FlightDateResult(parsed, DATE_ERROR_TOO_FAR_FUTURE, text)
+        return FlightDateResult(parsed, None, text)
+    return FlightDateResult(FALLBACK_DATE, DATE_ERROR_INVALID, text)
+
+
+# ---------------------------------------------------------------------------
 # 航班状态
 # ---------------------------------------------------------------------------
 STATUS_PLANNED = "PLANNED"

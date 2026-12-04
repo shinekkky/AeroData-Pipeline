@@ -19,6 +19,11 @@ from typing import Any
 from ..db.engine import Database
 from ..quality.rules import Anomaly, RULES_BY_CODE
 from .standards import (
+    DATE_ERROR_INVALID,
+    DATE_ERROR_MISSING,
+    DATE_ERROR_TOO_EARLY,
+    DATE_ERROR_TOO_FAR_FUTURE,
+    FALLBACK_DATE,
     build_flight_id,
     classify_delay,
     compute_delay_min,
@@ -29,6 +34,7 @@ from .standards import (
     normalize_flight_no,
     normalize_status,
     normalize_text,
+    parse_flight_date,
     parse_flight_time,
 )
 
@@ -103,12 +109,18 @@ class FlightTransformer:
         early_threshold_min: int = 5,
         max_duration_min: int = 20 * 60,
         default_date: date | None = None,
+        today: date | None = None,
+        flight_date_min: date | None = None,
+        future_date_days: int = 30,
     ):
         self.dims = dims
         self.delay_threshold_min = delay_threshold_min
         self.early_threshold_min = early_threshold_min
         self.max_duration_min = max_duration_min
         self.default_date = default_date or date.today()
+        self.today = today or self.default_date
+        self.flight_date_min = flight_date_min
+        self.future_date_days = future_date_days
 
     # -- 主流程 -----------------------------------------------------------
     def transform(self, raw: dict[str, Any], batch_id: str = "") -> CleanResult:
@@ -117,13 +129,19 @@ class FlightTransformer:
 
         # 1) 航班日期
         raw_date = normalize_text(raw.get("flight_date"))
-        flight_date = self._parse_date(raw_date)
-        date_missing = flight_date is None
-        if date_missing:
-            flight_date = self.default_date
-            # 异常在下面（拿到 flight_id 之后）再挂上：
-            # 规则级"受影响行数"是按 flight_id 去重的，
-            # 这里若不带 flight_id，同一行会被算成多行受影响。
+        date_result = parse_flight_date(
+            raw_date,
+            today=self.today,
+            min_date=self.flight_date_min or __import__("aerodata.etl.standards", fromlist=["DATE_MIN"]).DATE_MIN,
+            future_days=self.future_date_days,
+        )
+        flight_date = date_result.value
+        date_valid = 1 if date_result.ok else 0
+        date_is_fallback = 1 if date_result.is_fallback else 0
+        date_error = date_result.error
+        # 无效日期记录业务日期未知，但仍需写入 DWD（NOT NULL），用占位日期。
+        # 占位日期是常量（不是处理日期），保证同一条异常记录跨日重复处理
+        # 不会产生新的 flight_id 与日期漂移；运营统计与水位按 date_valid 过滤。
 
         # 2) 航班号
         flight_no = normalize_flight_no(raw.get("flight_no"))
@@ -171,6 +189,8 @@ class FlightTransformer:
             "flight_id": build_flight_id(flight_no, flight_date, dep_code, arr_code, sched_dep),
             "batch_id": batch_id,
             "flight_date": flight_date.isoformat(),
+            "date_valid": date_valid,
+            "date_is_fallback": date_is_fallback,
             "flight_no": flight_no,
             "flight_no_raw": flight_no_raw,
             "airline_id": airline_id,
@@ -217,14 +237,24 @@ class FlightTransformer:
         row["_airline_prefix"] = prefix
         row["_known_airline_prefix"] = prefix_known
 
-        # 航班日期缺失的异常：等 flight_id 算出来再挂，保证能按行去重
-        if date_missing:
+        # 航班日期异常：缺日期在拿到 flight_id 之后挂，保证能按行去重。
+        # 四类日期异常分别用独立规则码，便于质量报告分类。
+        if date_error is not None:
+            if date_error == DATE_ERROR_MISSING:
+                message = "航班日期缺失，已用占位日期回退（date_valid=0）"
+            elif date_error == DATE_ERROR_INVALID:
+                message = f"航班日期 {raw_date!r} 无法解析，已用占位日期回退（date_valid=0）"
+            elif date_error == DATE_ERROR_TOO_EARLY:
+                message = f"航班日期 {flight_date} 早于业务下限（date_valid=0）"
+            else:  # DATE_ERROR_TOO_FAR_FUTURE
+                message = f"航班日期 {flight_date} 超出未来窗口（date_valid=0）"
             anomalies.append(
                 self._anomaly(
-                    "MISSING_REQUIRED_FIELD",
-                    "航班日期缺失或不可解析，已回退到采集日期",
+                    date_error,
+                    message,
                     field_name="flight_date",
                     raw_value=raw_date,
+                    normalized_value=flight_date.isoformat(),
                     flight_no=flight_no,
                     stat_date=flight_date,
                     flight_id=str(row["flight_id"]),
@@ -339,6 +369,8 @@ DWD_COLUMNS: tuple[str, ...] = (
     "flight_id",
     "batch_id",
     "flight_date",
+    "date_valid",
+    "date_is_fallback",
     "flight_no",
     "flight_no_raw",
     "airline_id",

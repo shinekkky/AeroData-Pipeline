@@ -225,6 +225,17 @@ def list_quarantine(
     return db.fetch_all(sql, params)
 
 
+def _config_date_min(config: PipelineConfig) -> date | None:
+    """从配置解析业务日期下限，失败返回 None（由 standards 默认值兜底）。"""
+    raw = getattr(config, "flight_date_min", "") or ""
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
+
+
 def _issue_resolved(
     issue_type: str, record: dict[str, Any], cleaned_row: dict[str, Any]
 ) -> bool:
@@ -296,6 +307,9 @@ def requeue_quarantine(
         early_threshold_min=config.early_threshold_min,
         max_duration_min=config.max_flight_duration_min,
         default_date=now.date(),
+        today=now.date(),
+        flight_date_min=_config_date_min(config),
+        future_date_days=config.future_date_days,
     )
 
     with db.transaction():
@@ -321,6 +335,12 @@ def requeue_quarantine(
             new_flight_id = str(cleaned.row.get("flight_id") or "")
             if old_flight_id and old_flight_id != new_flight_id:
                 superseded.append(old_flight_id)
+                # 旧行的 flight_date 也要纳入重算，否则旧日期分区会残留。
+                old_row = db.fetch_one(
+                    "SELECT flight_date FROM dwd_flight WHERE flight_id = ?", (old_flight_id,)
+                )
+                if old_row and old_row.get("flight_date"):
+                    affected.add(str(old_row["flight_date"])[:10])
 
             values = dwd_values(cleaned.row)
             # created_at 不在更新列里：重放已有行时保留首次入库时间

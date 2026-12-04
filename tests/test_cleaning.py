@@ -112,10 +112,13 @@ class Test异常输入:
         notes = row["_time_notes"]["scheduled_dep_time"]
         assert notes["error"] == "invalid_format"
 
-    def test_日期缺失回退到采集日期(self, transformer: FlightTransformer) -> None:
+    def test_日期缺失回退到占位日期并标记无效(self, transformer: FlightTransformer) -> None:
         result = transformer.transform(make_record(flight_date=""))
-        assert result.row["flight_date"] == "2026-01-15"
-        assert any(a.rule_code == "MISSING_REQUIRED_FIELD" for a in result.anomalies)
+        # 不再用处理日期替代业务日期；用常量占位日期，标记 date_valid=0
+        assert result.row["flight_date"] == "1900-01-01"
+        assert result.row["date_valid"] == 0
+        assert result.row["date_is_fallback"] == 1
+        assert any(a.rule_code == "MISSING_FLIGHT_DATE" for a in result.anomalies)
 
     def test_未知航空公司不编造编码(self, transformer: FlightTransformer) -> None:
         row = transformer.transform(make_record(airline="无名航空")).row

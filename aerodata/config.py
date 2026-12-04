@@ -242,6 +242,10 @@ class PipelineConfig:
     early_threshold_min: int = 5
     max_flight_duration_min: int = 20 * 60
     min_flight_duration_min: int = 30
+    #: 业务日期下限，早于此日期视为无效（不进运营统计、不推进水位）。
+    flight_date_min: str = "2000-01-01"
+    #: 允许的未来航班日期窗口（天）。晚于 ``today + future_date_days`` 视为无效。
+    future_date_days: int = 30
     #: 增量回溯窗口（天）。每次增量从"上次成功水位 - lookback_days"开始重读，
     #: 用于吸收晚到数据与状态更新；0 表示只读水位之后的新日期。
     #: 注意：回溯窗口只能覆盖有限天数，不能替代基于变更日志的 CDC。

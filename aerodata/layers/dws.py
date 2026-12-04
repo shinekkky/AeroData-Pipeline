@@ -177,9 +177,10 @@ def _date_clause(dates: Sequence[date]) -> tuple[str, list[Any]]:
 def _load_facts(db: Database, dates: Sequence[date]) -> pd.DataFrame:
     """加载 DWD 事实，并关联当前维度属性。
 
-    名称类属性（航司名、出发机场名、航线名）从维度表读取当前值，
-    这样维度改名后执行 ``rebuild-aggregates`` 就能刷新历史展示属性；
-    维度表为空/未映射时回退到 DWD 里保存的标准化值。
+    只读取 ``date_valid=1`` 的记录——无效日期（占位日期 / 超范围日期）
+    不进入运营统计。名称类属性（航司名、出发机场名、航线名）从维度表
+    读取当前值，维度改名后重算可刷新历史展示属性；维度表为空/未映射时
+    回退到 DWD 里保存的标准化值。
     """
     where, params = _date_clause(dates)
     select_parts: list[str] = []
@@ -195,13 +196,14 @@ def _load_facts(db: Database, dates: Sequence[date]) -> pd.DataFrame:
         else:
             select_parts.append(f"f.{column}")
     select_parts.append("COALESCE(r.route_name, '') AS route_name")
+    valid_clause = " AND f.date_valid = 1" if where else " WHERE f.date_valid = 1"
     sql = (
         "SELECT " + ", ".join(select_parts) + " "
         "FROM dwd_flight f "
         "LEFT JOIN dim_route r ON f.route_id = r.route_id "
         "LEFT JOIN dim_airline al ON f.airline_id = al.airline_code "
         "LEFT JOIN dim_airport dp ON f.dep_airport_code = dp.airport_code"
-        f"{where}"
+        f"{where}{valid_clause}"
     )
     rows = db.fetch_all(sql, params)
     if not rows:

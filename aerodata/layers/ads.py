@@ -135,7 +135,10 @@ def _date_clause(dates: Sequence[date]) -> tuple[str, list[Any]]:
 
 
 def _load_facts(db: Database, dates: Sequence[date]) -> pd.DataFrame:
-    """加载 DWD 事实，航司名取当前维度值（维度改名后重算可刷新）。"""
+    """加载 DWD 事实，航司名取当前维度值（维度改名后重算可刷新）。
+
+    只读取 ``date_valid=1`` 的记录——无效日期不进入 ADS 运营统计。
+    """
     where, params = _date_clause(dates)
     select_parts: list[str] = []
     for column in _FACT_COLUMNS:
@@ -143,11 +146,12 @@ def _load_facts(db: Database, dates: Sequence[date]) -> pd.DataFrame:
             select_parts.append("COALESCE(al.airline_name, f.airline_name) AS airline_name")
         else:
             select_parts.append(f"f.{column}")
+    valid_clause = " AND f.date_valid = 1" if where else " WHERE f.date_valid = 1"
     sql = (
         "SELECT " + ", ".join(select_parts) + " "
         "FROM dwd_flight f "
         "LEFT JOIN dim_airline al ON f.airline_id = al.airline_code"
-        f"{where}"
+        f"{where}{valid_clause}"
     )
     rows = db.fetch_all(sql, params)
     if not rows:

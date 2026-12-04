@@ -216,7 +216,9 @@ DWD_FLIGHT = Table(
     columns=(
         Column("flight_id", "VARCHAR(40)", nullable=False, primary_key=True, comment="航班业务主键"),
         Column("batch_id", "VARCHAR(32)", nullable=False),
-        Column("flight_date", "DATE", nullable=False, comment="航班日期"),
+        Column("flight_date", "DATE", nullable=False, comment="航班日期（无效日期用占位日期，配合 date_valid 过滤）"),
+        Column("date_valid", "INT", default="1", comment="业务日期是否有效：0=缺失/非法/超范围，不进运营统计与水位"),
+        Column("date_is_fallback", "INT", default="0", comment="flight_date 是否为占位日期（无法解析时回退）"),
         Column("flight_no", "VARCHAR(32)", nullable=False, comment="标准化航班号"),
         Column("flight_no_raw", "VARCHAR(32)", comment="原始航班号"),
         Column("airline_id", "VARCHAR(8)", comment="航空公司编码"),

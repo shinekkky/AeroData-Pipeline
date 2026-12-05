@@ -39,7 +39,7 @@
 
 **事实表分两类：**
 
-- `dwd_flight` 是**事务事实表**（transaction fact）：一条记录对应一次航班观测；
+- `dwd_flight` 的业务粒度是**一个航班计划实例的当前状态**，不是一次采集观测；日期异常记录使用临时身份留作审计。
 - `dws_*_daily` 是**周期快照/聚合事实表**（periodic snapshot fact）：一条记录对应「一天 × 一个主题实体」的汇总。
 - `ads_*` 是**应用集市**（data mart），不再新增口径，只把 DWS/DWD 的数字换成看板直接可用的形状。
 
@@ -87,6 +87,19 @@
 > `dim_date` 也不在事实表里重复存代理键：事实表已有 `flight_date` / `stat_date`，
 > 分析时用 `dim_date.full_date = fact.stat_date` 关联即可。`date_key = YYYYMMDD`
 > 是给不擅长日期函数的分区/BI 工具用的稳定整数键。
+
+## 航班身份边界（Batch 2.3B 审计）
+
+| 字段 | 表 | 基线语义 |
+|---|---|---|
+| `row_hash` | `ods_flight` | 15 个归一化内容字段的指纹，用于 ODS 内容判重，**不是**稳定源身份。 |
+| `ods_id` / `batch_id` | `ods_flight` | 分别定位已保存的内容与入库批次；重复内容不新增 ODS 观测行。 |
+| `flight_id` | `dwd_flight` | 有效日期时标识计划实例；无效日期时用含内容哈希的临时身份。DWD 保存实例当前状态，不保存完整观测历史。 |
+| `date_valid` / `date_is_fallback` | `dwd_flight` | 业务日期有效性与占位标记；无效日期不进九主题统计和水位。 |
+
+当前没有已验证的稳定源记录 ID。实验分支上的 `source_identity_key` / `identity_status`
+及自动取代流程未通过正确性验收，不作为发布契约。候选匹配、迁移限制与复现证据见
+[航班身份治理设计](IDENTITY_GOVERNANCE_DESIGN.md)。
 
 ### 是否引入 SCD Type 2
 

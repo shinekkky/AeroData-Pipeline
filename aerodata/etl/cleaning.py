@@ -25,6 +25,8 @@ from .standards import (
     DATE_ERROR_TOO_FAR_FUTURE,
     FALLBACK_DATE,
     build_flight_id,
+    build_provisional_flight_id,
+    build_row_hash,
     classify_delay,
     compute_delay_min,
     compute_flight_duration_min,
@@ -185,8 +187,19 @@ class FlightTransformer:
             dep_delay, status.code, self.delay_threshold_min, self.early_threshold_min
         )
 
+        # 身份主键：有效日期用标准业务主键（不变）；日期无效时用临时身份主键
+        # 混入源端 row_hash，避免占位日期导致不同原始记录碰撞覆盖。
+        # 同一源记录重复采集 row_hash 相同 → 同一临时主键 → 幂等。
+        if date_valid:
+            flight_id = build_flight_id(flight_no, flight_date, dep_code, arr_code, sched_dep)
+        else:
+            source_row_hash = build_row_hash(raw)
+            flight_id = build_provisional_flight_id(
+                flight_no, flight_date, dep_code, arr_code, sched_dep, source_row_hash
+            )
+
         row: dict[str, Any] = {
-            "flight_id": build_flight_id(flight_no, flight_date, dep_code, arr_code, sched_dep),
+            "flight_id": flight_id,
             "batch_id": batch_id,
             "flight_date": flight_date.isoformat(),
             "date_valid": date_valid,

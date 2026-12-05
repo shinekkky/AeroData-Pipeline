@@ -449,6 +449,39 @@ def build_flight_id(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def build_provisional_flight_id(
+    flight_no: str,
+    flight_date: date,
+    dep_airport_code: str,
+    arr_airport_code: str,
+    scheduled_dep: datetime | None,
+    source_row_hash: str,
+) -> str:
+    """日期无效记录的临时身份主键。
+
+    与 :func:`build_flight_id` 同样的业务字段，再追加源端行哈希作为判别符：
+    不同源记录即使航班号/机场/计划时间完全相同（且日期都无效），
+    也会得到不同的 ``flight_id``，避免占位日期导致的静默覆盖。
+
+    * 同一源记录重复采集 → ``source_row_hash`` 相同 → 同一 ``flight_id``（幂等）
+    * 不同源记录 → ``source_row_hash`` 不同 → 不同 ``flight_id``（不碰撞）
+    * 有效日期记录不使用本函数，``flight_id`` 维持原算法（兼容性）
+    * 日期从无效修复为有效后，``flight_id`` 从临时身份变为正式身份，
+      重放流程通过 supersede 删除旧临时行并重算受影响日期
+    """
+    raw = "|".join(
+        [
+            flight_no.upper(),
+            flight_date.isoformat(),
+            dep_airport_code.upper(),
+            arr_airport_code.upper(),
+            scheduled_dep.strftime("%Y-%m-%d %H:%M") if scheduled_dep else "",
+            source_row_hash,
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
 def build_row_hash(record: dict[str, object]) -> str:
     """ODS 行哈希：对全部业务字段做稳定摘要，用于幂等去重。"""
     fields = (

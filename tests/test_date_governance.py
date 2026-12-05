@@ -166,7 +166,6 @@ class TestDWD日期:
 
     def test_超范围日期保留真实值但无效(self, tx):
         row = tx.transform(make_record(flight_date="2099-01-01")).row
-        assert row["flight_valid"] if False else True
         assert row["date_valid"] == 0
         assert row["date_is_fallback"] == 0  # 可解析，只是超范围
         assert row["flight_date"] == "2099-01-01"

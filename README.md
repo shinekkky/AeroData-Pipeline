@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/shinekkky/AeroData-Pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/shinekkky/AeroData-Pipeline/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Tests](https://img.shields.io/badge/tests-345%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-414%20passed-brightgreen)
 
 > 把多源航班数据接进来，清洗成规范明细，沉淀成能直接分析的数据资产，
 > 并且对数据质量问题**可发现、可解释、可追溯**。
@@ -150,6 +150,8 @@
 - `rebuild-aggregates` 按日期从 DWD 重算全部 DWS/ADS，用于历史回填、维度改名后刷新
   展示属性，以及 Schema 升级后的新指标回填。重算会**先删除目标日期的旧汇总行再插入**，
   因此隔离修复、DWD 删除、航线删除后不会残留陈旧分组；整个重算在一个事务内，失败回滚。
+  全量重算只取 `date_valid=1` 的业务日期，显式 `--date/--since/--until` 也会过滤掉
+  占位日期和超出允许范围的日期，不会让 `dim_date` 被 1900/2099 撑大。
 
 > **航线覆盖率的分母用维表，不用「当日出现过的航线」。**
 > 否则没被采到的航线会从分母里消失，覆盖率永远接近 100%——那就不是覆盖率了。
@@ -499,7 +501,7 @@ SQLite 没有原生分区，所以走**双轨**：
 
 | 字段 | 含义 |
 |---|---|
-| `last_flight_date` | 已**成功处理**到的业务日期上限。只接受"源端日期可解析、关键业务字段（航班号/起降机场/航司）可用且未进入隔离区"的记录；只前进不后退；空批次 / 全部隔离批次保持原值 |
+| `last_flight_date` | 已**成功处理**到的业务日期上限。只接受"源端日期可解析、`date_valid=1`、关键业务字段（航班号/起降机场/航司）可用且未进入隔离区"的记录；只前进不后退；空批次 / 全部隔离批次保持原值 |
 | `last_run_at` / `last_batch_id` | 最近一次**成功**运行的时间与批次号；即使日期没推进也会刷新 |
 | `total_rows` | 该源在 ODS 的**累计实际行数**（用 `COUNT` 计算，重复运行不会重复累计） |
 | `last_batch_rows` | 最近一次成功批次的**源端记录数**，与累计值分开 |
@@ -566,6 +568,40 @@ effective_since = last_flight_date - lookback_days      # 默认 lookback_days =
 验证数据、质量表与水位全部回滚，失败批次与失败层日志仍然保留；
 也覆盖"提交成功但日志写失败"不回改批次状态。
 
+### 9.5 日期治理：业务日期可信、异常日期不污染统计
+
+DWD 用两个标志区分业务日期是否可用：
+
+| 字段 | 含义 |
+|---|---|
+| `date_valid` | 1=业务日期有效，可参与 DWS/ADS 与水位；0=缺失/非法/超出允许范围 |
+| `date_is_fallback` | 1=`flight_date` 是占位日期（源端日期完全无法解析）；0=不是 |
+
+日期规则：
+
+- 有效范围：`flight_date_min`（默认 2000-01-01）到 `today + future_date_days`（默认 30 天）。
+- 缺失/非法日期不再用运行当天替代，写入常量占位日期 `1900-01-01`，并标
+  `date_valid=0, date_is_fallback=1`。占位日期是常量，跨日重复处理不会产生新的
+  `flight_id`，不会日期漂移。
+- 超范围日期（源端真实给出 1999 年、2099 年等）保留解析出的真实日期但标
+  `date_valid=0`，便于追溯；不进入运营统计。
+- 五个 DWS 和四个 ADS 的 `_load_facts` 只读取 `date_valid=1` 的记录。
+- 水位只接受 `date_valid=1` 的日期；2099/超早/非法日期都不会推进水位。
+- 全量重算 `dates_in_dwd()` 只返回有效日期；显式日期也经过范围过滤，
+  `ensure_date_dimension` 不会被无效日期扩展。
+
+异常日期记录的身份：有效日期继续使用原 `flight_id`（航班号+日期+机场+计划起飞时间），
+不变；日期无效的记录使用临时身份——在原业务字段后追加源端 `row_hash`。这样：
+
+- 不同源记录即使日期都无效、业务字段相同，也不会生成相同 `flight_id` 互相覆盖；
+- 同一源记录重复采集 `row_hash` 相同，仍保持幂等；
+- 日期修复为有效后，`flight_id` 从临时身份变为正式身份，隔离重放通过 supersede
+  删除旧临时行并重算旧/新日期。
+
+旧库迁移：`ensure_columns` 以 DEFAULT 1 补齐 `date_valid`；`init-db` /
+`rebuild-aggregates` 会执行可重复的回填，把明确超出范围的旧日期标为无效。
+范围内旧记录无法与真实日期区分（见第十二节边界说明）。
+
 ---
 
 ## 十、目录结构
@@ -618,7 +654,7 @@ AeroData Pipeline/
 │       └── model_audit.py   维度/事实/汇总三层模型审计
 ├── data/reference/          可版本化的参考数据
 ├── scripts/                 样例导出 / 连通性探测 / 缺陷覆盖率评估
-├── tests/                   pytest 用例（345 个）
+├── tests/                   pytest 用例（414 个）
 ├── config/                  配置（local.json = 本地 SQLite 离线）
 └── reports/                 质量报告输出
 ```
@@ -628,7 +664,7 @@ AeroData Pipeline/
 ## 十一、测试
 
 ```bash
-python -m pytest -q      # 345 passed
+python -m pytest -q      # 414 passed
 ```
 
 | 文件 | 用例 | 覆盖重点 |
@@ -641,7 +677,9 @@ python -m pytest -q      # 345 passed
 | `test_metric_catalog.py` | 10 | 指标目录完整性、来源表/关键列真实存在、同步幂等 |
 | `test_model_audit.py` | 11 | 维度/事实检查、DWD/DWS/ADS 对账、脏数据只告警 |
 | `test_analytics_upgrade.py` | 13 | DWS 完成/取消/延误率、机场出港/进港分开、区域 OD、历史重算/回填/回滚与维度改名 |
-| `test_rebuild_correctness.py` | 7 | 按日期重算删除陈旧分组：隔离修复、DWD 删除、航线删除、空日期、事务回滚 |
+| `test_rebuild_correctness.py` | 9 | 按日期重算删除陈旧分组：隔离修复、DWD 删除、航线删除、空日期、多日期批量/隔离重算、事务回滚 |
+| `test_date_governance.py` | 35 | 日期解析与范围、date_valid/占位日期、九主题无效日期过滤、水位、重放日期 |
+| `test_date_acceptance.py` | 32 | 全量重算日期范围/维度保护、异常日期身份碰撞、九主题混合与重算、迁移回填、写入路径 |
 | `test_dimensions.py` | 3 | 机场同名不同码、人工别名覆盖冲突检测 |
 | `test_quality.py` | 22 | 每条规则该报就报、不该报不报 |
 | `test_quality_catalog.py` | 23 | 目录完整性、**Accuracy 规则必须是 SKIPPED**、错误率口径 |
@@ -665,6 +703,14 @@ python -m pytest -q      # 345 passed
   SQLite 后端已全量验证。本轮新增的 `ALTER TABLE ADD COLUMN` 迁移逻辑
   同样只做了 SQLite 实测。
 - 上游采集侧在本机网络受限，因此本次没有拿到线上真实航班明细。
+- **日期治理的历史边界**：Batch 2.3A 之前的旧库中，由“默认日期回退”产生的
+  记录在 DWD 里与真实有效日期不可区分；迁移只能无歧义地把明确超范围
+  （如 1900/2099）的旧日期标为无效，范围内的旧回退记录保留 `date_valid=1`
+  并记录此边界，不伪造历史准确性。
+- **日期修复的清理边界**：正常 ETL 中，若同一条源记录的日期从无效改为有效，
+  源端没有稳定标识可用于关联旧临时身份，旧的无日期审计行会保留在 DWD
+  （`date_valid=0`，不进入统计）。隔离重放路径会通过 supersede 正确删除旧
+  临时行并重算；完整身份治理留待后续批次。
 - **增量采用"日期水位 + 有限回溯窗口"**：默认只重读最近 3 天，
   超过窗口的迟到数据仍可能遗漏；没有源端 `update_time` / binlog 位点，
   因此**不声称支持 CDC**。

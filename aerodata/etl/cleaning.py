@@ -416,8 +416,18 @@ DWD_COLUMNS: tuple[str, ...] = (
 
 
 def dwd_values(row: dict[str, Any]) -> list[Any]:
-    """按 :data:`DWD_COLUMNS` 取出待写入的值（诊断字段自动剔除）。"""
-    return [row.get(column) for column in DWD_COLUMNS]
+    """按 :data:`DWD_COLUMNS` 取出待写入的值（诊断字段自动剔除）。
+
+    ``date_valid`` / ``date_is_fallback`` 缺失时显式写 0（未知），
+    绝不依赖数据库 DEFAULT 1——否则漏赋值的异常记录会被误标为有效日期。
+    """
+    values: list[Any] = []
+    for column in DWD_COLUMNS:
+        value = row.get(column)
+        if column in {"date_valid", "date_is_fallback"} and value is None:
+            value = 0
+        values.append(value)
+    return values
 
 
 #: 判断"真实更新"时要比较的业务字段。

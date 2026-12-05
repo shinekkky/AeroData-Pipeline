@@ -82,6 +82,12 @@ def cmd_init_db(args: argparse.Namespace, config: PipelineConfig) -> int:
     with Database(config.db).connect() as db:
         statements = create_all(db)
         print(f"[init-db] 已创建/确认 {len(statements)} 条建表/补列/建索引语句（{config.db.dialect}）")
+        # 旧库升级：把超范围的旧 DWD 日期标为无效（可重复执行）
+        from .layers.rebuild import backfill_legacy_date_flags
+
+        marked = backfill_legacy_date_flags(db, config)
+        if marked:
+            print(f"[init-db] 日期治理: {marked} 条超范围旧记录标记为 date_valid=0")
         counts = load_dimensions(db, config.source.routes_file or DEFAULT_ROUTES)
         for name, count in counts.items():
             print(f"[init-db] {name}: 写入 {count} 行")
@@ -537,10 +543,17 @@ def cmd_model_check(args: argparse.Namespace, config: PipelineConfig) -> int:
 
 def cmd_rebuild_agg(args: argparse.Namespace, config: PipelineConfig) -> int:
     """按日期重算全部 DWS / ADS（历史回填 / 维度属性刷新）。"""
-    from .layers.rebuild import dates_in_dwd, rebuild_aggregates
+    from .layers.rebuild import (
+        backfill_legacy_date_flags,
+        dates_in_dwd,
+        filter_valid_rebuild_dates,
+        rebuild_aggregates,
+    )
 
     with Database(config.db).connect() as db:
         create_all(db)
+        # 旧库升级：先修正超范围旧记录的日期标记，再做全量重算
+        backfill_legacy_date_flags(db, config)
         if args.date:
             dates = [date.fromisoformat(args.date)]
         else:
@@ -551,6 +564,11 @@ def cmd_rebuild_agg(args: argparse.Namespace, config: PipelineConfig) -> int:
             if args.until:
                 until = date.fromisoformat(args.until)
                 dates = [item for item in dates if item <= until]
+        requested = list(dates)
+        dates = filter_valid_rebuild_dates(requested, config)
+        skipped = len(set(requested)) - len(dates)
+        if skipped:
+            print(f"[rebuild] 已跳过 {skipped} 个超出业务日期范围的日期")
         counts = rebuild_aggregates(db, dates, config)
 
     if args.json:
